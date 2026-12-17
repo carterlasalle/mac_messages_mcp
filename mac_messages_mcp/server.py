@@ -1,13 +1,19 @@
 # Copyright (c) 2023 Carter Lasalle
 """Mac Messages MCP - Entry point fixed for proper MCP protocol implementation."""
 
+import argparse
+import hmac
 import logging
+import os
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mac_messages_mcp.content import search_attachment_contents
 from mac_messages_mcp.messages import (
@@ -1099,11 +1105,156 @@ def get_contact_messages_resource(contact: str, hours: int = 24) -> str:
     return get_recent_messages(hours=hours, contact=contact)
 
 
-def run_server() -> None:
+DEFAULT_HTTP_PORT = 8765
+DEFAULT_HTTP_PATH = "/mcp"
+TOKEN_ENV = "MAC_MESSAGES_MCP_TOKEN"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_LOOPBACK_ALLOWED_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+_LOOPBACK_ALLOWED_ORIGINS = [
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "http://[::1]:*",
+]
+
+
+def token_matches(header: str | None, token: str) -> bool:
+    """Return True when ``header`` is ``Bearer <token>``; constant-time compare."""
+    if not header:
+        return False
+    scheme, _, presented = header.partition(" ")
+    if scheme.lower() != "bearer" or not presented or not token:
+        return False
+    return hmac.compare_digest(presented.encode(), token.encode())
+
+
+class BearerAuthMiddleware:
+    """ASGI middleware: every non-lifespan request needs the bearer token."""
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        header = None
+        for name, value in scope.get("headers", []):
+            if name == b"authorization":
+                header = value.decode("latin-1")
+                break
+        if token_matches(header, self.token):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            # Non-HTTP scopes (websocket) are not served; refuse without a body.
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"www-authenticate", b"Bearer"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"Unauthorized\n"})
+
+
+def build_http_app(token: str) -> ASGIApp:
+    """Return the streamable HTTP app behind bearer auth and Host/Origin checks."""
+    if not token:
+        raise ValueError("bearer token must be non-empty")
+    mcp.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(_LOOPBACK_ALLOWED_HOSTS),
+        allowed_origins=list(_LOOPBACK_ALLOWED_ORIGINS),
+    )
+    return BearerAuthMiddleware(mcp.streamable_http_app(), token)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``mac-messages-mcp`` server argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="mac-messages-mcp",
+        description=(
+            "Run the Mac Messages MCP server. streamable-http is a local-only "
+            "convenience, not a production-grade server."
+        ),
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="MCP transport (default: stdio).",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="streamable-http bind host; loopback only (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_HTTP_PORT,
+        help=f"streamable-http port (default: {DEFAULT_HTTP_PORT}).",
+    )
+    parser.add_argument(
+        "--path",
+        default=DEFAULT_HTTP_PATH,
+        help=f"streamable-http endpoint path (default: {DEFAULT_HTTP_PATH}).",
+    )
+    return parser
+
+
+def run_server(argv: Sequence[str] | None = None) -> None:
     """Run the MCP server with proper error handling."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.transport == "stdio":
+        try:
+            logger.info("Starting Mac Messages MCP server...")
+            mcp.run(transport="stdio")
+        except Exception:
+            logger.exception("Failed to start server")
+            sys.exit(1)
+        return
+
+    if args.host not in LOOPBACK_HOSTS:
+        parser.error(
+            f"--host {args.host!r} is not loopback; streamable-http binds only to "
+            f"{', '.join(sorted(LOOPBACK_HOSTS))}."
+        )
+    if not 1 <= args.port <= 65535:
+        parser.error(f"--port {args.port} must be between 1 and 65535.")
+    if not args.path.startswith("/"):
+        parser.error(f"--path {args.path!r} must start with '/'.")
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if not token:
+        parser.error(f"streamable-http requires a non-empty {TOKEN_ENV} bearer token.")
+    # Never let /etc/hosts pick the bind address for "localhost".
+    bind_host = "127.0.0.1" if args.host == "localhost" else args.host
+
+    import uvicorn
+
     try:
-        logger.info("Starting Mac Messages MCP server...")
-        mcp.run()
+        mcp.settings.host = bind_host
+        mcp.settings.port = args.port
+        mcp.settings.streamable_http_path = args.path
+        app = build_http_app(token)
+        logger.warning(
+            "streamable-http is local-only and not a production-grade server."
+        )
+        logger.info(
+            "Starting Mac Messages MCP server on http://%s:%d%s",
+            bind_host,
+            args.port,
+            args.path,
+        )
+        uvicorn.run(app, host=bind_host, port=args.port, log_level="warning")
     except Exception:
         logger.exception("Failed to start server")
         sys.exit(1)
