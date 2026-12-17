@@ -236,47 +236,39 @@ Macs.
 
 #### Optional: run over HTTP on this Mac
 
-The server can also run as one long-lived local process that MCP clients
-connect to over streamable HTTP. This helps with macOS permissions: grant Full
-Disk Access and Messages automation to that one process instead of to every
-client app that launches the server. It also isolates the MCP server from your
-clients, which then need only a URL and a token, not access to your Messages
-data.
+Experimental. Run one long-lived server that clients reach by URL and token.
+Full Disk Access and Messages automation go to that one process, not to every
+client app.
 
-**This is not a production-grade server.** It is for local use on your own Mac
-only. Do not expose it to a network, proxy it, or tunnel it.
+**Not production-grade. Local use only.** Never expose, proxy, or tunnel it.
 
-The HTTP mode enforces these guards and refuses to start without them:
+Guards (the server refuses to start without them):
 
-- It binds only to loopback: `127.0.0.1` (default), `::1`, or `localhost`.
-- It requires a bearer token in `MAC_MESSAGES_MCP_TOKEN`. Every request
-  without `Authorization: Bearer <token>` gets `401`.
-- It rejects requests whose `Host` or `Origin` is not loopback (DNS rebinding
-  protection).
+- Loopback bind only: `127.0.0.1` (default), `::1`, `localhost`.
+- Bearer token from `MAC_MESSAGES_MCP_TOKEN`; missing or wrong token gets `401`.
+- Non-loopback `Host` or `Origin` is rejected (DNS rebinding protection).
 
-Options: `--host` (default `127.0.0.1`), `--port` (default `8765`), and
-`--path` (default `/mcp`). The endpoint URL is
-`http://127.0.0.1:<port><path>`.
+Flags: `--port` (default `8765`), `--path` (default `/mcp`), `--host`.
 
-Generate a token and start the server:
+Quick run:
 
 ```bash
 export MAC_MESSAGES_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-uvx mac-messages-mcp --transport streamable-http --port 8765
+uvx mac-messages-mcp --transport streamable-http
 ```
 
-To keep it running across logins, use a launchd agent with its own Python, so
-Full Disk Access goes to this server only. macOS grants Full Disk Access per
-binary. A symlinked venv Python resolves to the shared interpreter, which would
-grant every script that uses it the same access, so copy the interpreter:
+##### launchd
+
+Full Disk Access is granted per binary, so give the server its own copied
+interpreter. A symlinked venv Python resolves to the shared one.
 
 ```bash
 "$(uv python find 3.12)" -m venv --copies ~/.mac-messages-mcp
 ~/.mac-messages-mcp/bin/python -m pip install mac-messages-mcp
 ```
 
-Save this as `~/Library/LaunchAgents/com.example.mac-messages-mcp.plist`,
-replacing the token and `/Users/YOU`:
+Save as `~/Library/LaunchAgents/com.example.mac-messages-mcp.plist`; replace
+the token and `/Users/YOU`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -310,22 +302,30 @@ replacing the token and `/Users/YOU`:
 </plist>
 ```
 
-The plist holds the token, so make it readable only by you, then load it:
+The plist holds the token. Lock it down and load it:
 
 ```bash
 chmod 600 ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
 ```
 
-In **System Settings → Privacy & Security → Full Disk Access**, add
-`~/.mac-messages-mcp/bin/python` (press Cmd+Shift+G in the file picker and
-paste the path) and nothing else. Do not grant your terminal or the shared
-`uv` Python. macOS checks the process launchd starts, so only this agent
-gets access. This is not a hard boundary: any process running as your user can
-still run that binary through its own launch agent.
+Grant Full Disk Access to `~/.mac-messages-mcp/bin/python` only (System
+Settings, Privacy & Security, Full Disk Access; Cmd+Shift+G to paste the path).
+Not your terminal, not the shared `uv` Python.
 
-Claude Code connects with an `http` entry. Export the same token in the shell
-that starts Claude Code, then add this under `mcpServers` in `~/.claude.json`:
+Caveats:
+
+- Apple fully supports Full Disk Access only for app bundles. A bare binary
+  may lose or ignore the grant; verify on your macOS version.
+- Replacing the interpreter (Python upgrade) likely drops the grant.
+- Messages automation cannot be granted in Settings. The first send triggers
+  the prompt.
+- Not a hard boundary: any process running as you can start that binary.
+
+##### Claude Code
+
+Export the same token in the shell that starts Claude Code, then add under
+`mcpServers` in `~/.claude.json`:
 
 ```json
 "mac-messages": {
