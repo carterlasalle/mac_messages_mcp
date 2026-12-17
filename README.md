@@ -265,9 +265,18 @@ export MAC_MESSAGES_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 uvx mac-messages-mcp --transport streamable-http --port 8765
 ```
 
-To keep it running across logins, use a launchd agent. Save this as
-`~/Library/LaunchAgents/com.example.mac-messages-mcp.plist`, replacing the
-token and the `uvx` path (`which uvx`):
+To keep it running across logins, use a launchd agent with its own Python, so
+Full Disk Access goes to this server only. macOS grants Full Disk Access per
+binary. A symlinked venv Python resolves to the shared interpreter, which would
+grant every script that uses it the same access, so copy the interpreter:
+
+```bash
+"$(uv python find 3.12)" -m venv --copies ~/.mac-messages-mcp
+~/.mac-messages-mcp/bin/python -m pip install mac-messages-mcp
+```
+
+Save this as `~/Library/LaunchAgents/com.example.mac-messages-mcp.plist`,
+replacing the token and `/Users/YOU`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -278,8 +287,9 @@ token and the `uvx` path (`which uvx`):
   <string>com.example.mac-messages-mcp</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/uvx</string>
-    <string>mac-messages-mcp</string>
+    <string>/Users/YOU/.mac-messages-mcp/bin/python</string>
+    <string>-m</string>
+    <string>mac_messages_mcp.server</string>
     <string>--transport</string>
     <string>streamable-http</string>
     <string>--port</string>
@@ -307,8 +317,12 @@ chmod 600 ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
 ```
 
-Grant Full Disk Access to the binary that launchd runs (the `uvx`-managed
-Python), not to your terminal.
+In **System Settings → Privacy & Security → Full Disk Access**, add
+`~/.mac-messages-mcp/bin/python` (press Cmd+Shift+G in the file picker and
+paste the path) and nothing else. Do not grant your terminal or the shared
+`uv` Python. macOS checks the process launchd starts, so only this agent
+gets access. This is not a hard boundary: any process running as your user can
+still run that binary through its own launch agent.
 
 Claude Code connects with an `http` entry. Export the same token in the shell
 that starts Claude Code, then add this under `mcpServers` in `~/.claude.json`:
