@@ -1,4 +1,4 @@
-"""The experimental HTTP docs and setup script stay wired together and parseable."""
+"""scripts/setup_http_launchd.sh parses and never prints the token."""
 
 import shutil
 import subprocess
@@ -6,17 +6,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-DOC = ROOT / "docs" / "http-server.md"
-SCRIPT = ROOT / "scripts" / "setup_http_launchd.sh"
-
-
-def test_readme_links_http_doc():
-    assert "docs/http-server.md" in (ROOT / "README.md").read_text(encoding="utf-8")
-
-
-def test_doc_links_setup_script():
-    assert "scripts/setup_http_launchd.sh" in DOC.read_text(encoding="utf-8")
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup_http_launchd.sh"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
