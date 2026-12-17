@@ -7,6 +7,7 @@ from starlette.testclient import TestClient
 from starlette.types import Receive, Scope, Send
 
 from mac_messages_mcp import server
+from mac_messages_mcp.messages import send_message as server_send_message
 
 TOKEN = "s3cret-token-value"
 
@@ -258,6 +259,83 @@ def test_http_integration_valid_token_initializes(http_client):
     assert response.status_code == 200
     assert response.headers.get("mcp-session-id")
     assert "MessageBridge" in response.text
+
+
+def _new_session(http_client) -> str:
+    headers = {**_MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+    response = http_client.post("/mcp", json=_INITIALIZE, headers=headers)
+    assert response.status_code == 200, response.text
+    session_id = response.headers["mcp-session-id"]
+    http_client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        headers={**headers, "mcp-session-id": session_id},
+    )
+    return session_id
+
+
+def _call_tool(http_client, session_id: str, name: str, arguments: dict) -> None:
+    headers = {
+        **_MCP_HEADERS,
+        "Authorization": f"Bearer {TOKEN}",
+        "mcp-session-id": session_id,
+    }
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+    response = http_client.post("/mcp", json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+
+
+def test_contact_selections_are_isolated_per_http_session(http_client):
+    contacts = {
+        "alice": [
+            {"name": "Alice Example", "phone": "+10000000001", "score": 0.9},
+            {"name": "Alicia Example", "phone": "+10000000002", "score": 0.8},
+        ],
+        "bob": [
+            {"name": "Bob Example", "phone": "+10000000003", "score": 0.9},
+            {"name": "Bobby Example", "phone": "+10000000004", "score": 0.8},
+        ],
+    }
+    with (
+        patch(
+            "mac_messages_mcp.server.find_contact_by_name",
+            side_effect=lambda name: contacts[name],
+        ),
+        patch(
+            "mac_messages_mcp.server.send_message",
+            side_effect=server_send_message,
+        ),
+        patch(
+            "mac_messages_mcp.messages._send_message_to_recipient",
+            return_value="Sent",
+        ) as deliver,
+    ):
+        session_a = _new_session(http_client)
+        session_b = _new_session(http_client)
+
+        _call_tool(http_client, session_a, "tool_find_contact", {"name": "alice"})
+        _call_tool(http_client, session_b, "tool_find_contact", {"name": "bob"})
+
+        _call_tool(
+            http_client,
+            session_a,
+            "tool_send_message",
+            {"recipient": "contact:1", "message": "to alice"},
+        )
+        assert deliver.call_args.args[0] == "+10000000001"
+
+        _call_tool(
+            http_client,
+            session_b,
+            "tool_send_message",
+            {"recipient": "contact:1", "message": "to bob"},
+        )
+        assert deliver.call_args.args[0] == "+10000000003"
 
 
 def test_token_compare_uses_hmac_compare_digest():

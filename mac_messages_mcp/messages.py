@@ -16,8 +16,10 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from mcp.server.fastmcp import Image
+from mcp.server.lowlevel.server import request_ctx
 from thefuzz import fuzz
 
 from .phone import (
@@ -823,24 +825,48 @@ def find_contact_by_name(name: str) -> list[dict[str, Any]]:
     return sorted(seen_phones.values(), key=operator.itemgetter("score"), reverse=True)
 
 
-# Shared disambiguation store for `contact:N` selectors.
+# Disambiguation stores for `contact:N` selectors.
+#
 # Previously each consumer kept its own function-attribute cache
 # (`send_message.recent_matches`, `get_recent_messages.recent_matches`) and
 # `tool_find_contact` wrote to neither, so a selector printed by one tool
-# could never resolve in another. One module-level list, capped to the
-# entries actually shown to the user (<=10).
-_recent_contact_matches: list[dict[str, Any]] = []
+# could never resolve in another. One store per MCP session now serves the
+# tools and resources that session calls, so concurrent HTTP clients cannot
+# resolve each other's selectors. Lists are capped to the entries actually
+# shown to the user (<=10). Calls outside an MCP request (direct API use, the
+# scheduler thread) use the process-local default, which is kept in sync.
+_MAX_RECENT_CONTACT_MATCHES = 10
+_default_recent_contact_matches: list[dict[str, Any]] = []
+_session_recent_contact_matches: WeakKeyDictionary[Any, list[dict[str, Any]]] = (
+    WeakKeyDictionary()
+)
+
+
+def _recent_contact_matches_store() -> list[dict[str, Any]]:
+    """Return the `contact:N` store for the current MCP session."""
+    try:
+        session = request_ctx.get().session
+    except LookupError:
+        return _default_recent_contact_matches
+    store = _session_recent_contact_matches.get(session)
+    if store is None:
+        store = []
+        _session_recent_contact_matches[session] = store
+    return store
 
 
 def set_recent_contact_matches(matches: list[dict[str, Any]]) -> None:
-    """Record the disambiguation list shown to the user."""
-    global _recent_contact_matches
-    _recent_contact_matches = matches[:10].copy()
+    """Record the disambiguation list shown to the current session."""
+    capped = matches[:_MAX_RECENT_CONTACT_MATCHES].copy()
+    store = _recent_contact_matches_store()
+    store[:] = capped
+    if store is not _default_recent_contact_matches:
+        _default_recent_contact_matches[:] = capped
 
 
 def get_recent_contact_matches() -> list[dict[str, Any]]:
-    """Return the last disambiguation list shown to the user."""
-    return _recent_contact_matches
+    """Return the current session's last disambiguation list."""
+    return list(_recent_contact_matches_store())
 
 
 def send_message(
