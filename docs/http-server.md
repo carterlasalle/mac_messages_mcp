@@ -44,9 +44,30 @@ export MAC_MESSAGES_MCP_TOKEN="$(security find-generic-password -a "$USER" -s ma
 }
 ```
 
+GUI launches skip `~/.zshrc`. Put the token in `~/.claude/settings.json`
+under `"env"` instead.
+
+## Claude Desktop
+
+Edit `~/Library/Application Support/Claude/claude_desktop_config.json`, under
+`mcpServers`. It takes commands only, not URLs, so bridge with `mcp-remote`
+(pin a version; use the full `npx` path from `which npx`):
+
+```json
+"mac-messages-http": {
+  "command": "/opt/homebrew/bin/npx",
+  "args": ["-y", "mcp-remote@<version>", "http://127.0.0.1:8765/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+  "env": { "AUTH_HEADER": "Bearer <token>" }
+}
+```
+
 ## Operate
 
-- Rotate token: `./scripts/setup_http_launchd.sh --rotate-token`, then restart Claude Code.
+- Copy the token without printing it: `security find-generic-password -a "$USER" -s mac-messages-mcp -w | pbcopy`.
+- Rotate token: `./scripts/setup_http_launchd.sh --rotate-token`, then update
+  every client that holds a copy and restart it.
+- Stuck "starting" / "Waiting for authorization": the client sent a stale
+  token (`401`). Re-copy it.
 - Log: `~/Library/Logs/mac-messages-mcp.log`.
 - Uninstall: `launchctl bootout gui/$(id -u)/local.mac-messages-mcp`, delete the
   plist, `~/.mac-messages-mcp`, and the Keychain item; remove `python` from Full Disk Access.
