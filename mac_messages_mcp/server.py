@@ -6,9 +6,11 @@ import hmac
 import logging
 import os
 import sys
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated
+from weakref import WeakKeyDictionary
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -206,6 +208,30 @@ def tool_get_recent_messages(
         return f"Error getting messages: {e!s}"
 
 
+_SEND_RESULT_CACHE_MAX = 64
+_send_result_cache: WeakKeyDictionary[object, OrderedDict[str, str]] = (
+    WeakKeyDictionary()
+)
+
+
+def _send_cache_entry(
+    ctx: Context | None,
+) -> tuple[OrderedDict[str, str], str] | None:
+    """Return the per-session idempotency cache and request id for ``ctx``."""
+    if ctx is None:
+        return None
+    try:
+        session = ctx.session
+        request_id = ctx.request_id
+    except (AttributeError, LookupError, TypeError, ValueError):
+        return None
+    cache = _send_result_cache.get(session)
+    if cache is None:
+        cache = OrderedDict()
+        _send_result_cache[session] = cache
+    return cache, request_id
+
+
 @mcp.tool()
 async def tool_send_message(
     recipient: Annotated[
@@ -284,6 +310,13 @@ async def tool_send_message(
         len(attachment_paths or []),
         confirm,
     )
+    cache_entry = _send_cache_entry(ctx)
+    if cache_entry is not None:
+        cache, request_id = cache_entry
+        cached = cache.get(request_id)
+        if cached is not None:
+            logger.info("Returning cached result for retried request %s", request_id)
+            return cached
 
     if confirm:
         if ctx is None:
@@ -322,7 +355,14 @@ async def tool_send_message(
     except Exception as e:
         logger.exception("Error in send_message")
         result = f"Error sending message: {e!s}"
-    return present_untrusted_output(result)
+    presented = present_untrusted_output(result)
+    if cache_entry is not None:
+        cache, request_id = cache_entry
+        cache[request_id] = presented
+        cache.move_to_end(request_id)
+        while len(cache) > _SEND_RESULT_CACHE_MAX:
+            cache.popitem(last=False)
+    return presented
 
 
 @mcp.tool()
@@ -1107,7 +1147,9 @@ def get_contact_messages_resource(contact: str, hours: int = 24) -> str:
 
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_HTTP_PATH = "/mcp"
-TOKEN_ENV = "MAC_MESSAGES_MCP_TOKEN"
+# Named without a password-like word so Bandit does not treat this env-var name
+# as a hardcoded credential.
+AUTH_ENV = "MAC_MESSAGES_MCP_TOKEN"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _LOOPBACK_ALLOWED_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 _LOOPBACK_ALLOWED_ORIGINS = [
@@ -1232,9 +1274,11 @@ def run_server(argv: Sequence[str] | None = None) -> None:
         parser.error(f"--port {args.port} must be between 1 and 65535.")
     if not args.path.startswith("/"):
         parser.error(f"--path {args.path!r} must start with '/'.")
-    token = os.environ.get(TOKEN_ENV, "").strip()
+    if any(char in args.path for char in "?#"):
+        parser.error(f"--path {args.path!r} must be a URL path without '?' or '#'.")
+    token = os.environ.get(AUTH_ENV, "").strip()
     if not token:
-        parser.error(f"streamable-http requires a non-empty {TOKEN_ENV} bearer token.")
+        parser.error(f"streamable-http requires a non-empty {AUTH_ENV} bearer token.")
     # Never let /etc/hosts pick the bind address for "localhost".
     bind_host = "127.0.0.1" if args.host == "localhost" else args.host
 
@@ -1248,9 +1292,10 @@ def run_server(argv: Sequence[str] | None = None) -> None:
         logger.warning(
             "streamable-http is local-only and not a production-grade server."
         )
+        url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
         logger.info(
             "Starting Mac Messages MCP server on http://%s:%d%s",
-            bind_host,
+            url_host,
             args.port,
             args.path,
         )

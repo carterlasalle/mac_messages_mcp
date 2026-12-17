@@ -6,7 +6,7 @@ server's Python gets macOS privacy access.
 **Experimental. Local use only. Never expose, proxy, or tunnel it.**
 
 Guards: loopback bind only, bearer token required (`401` otherwise),
-non-loopback `Host`/`Origin` rejected (`421`).
+non-loopback `Host` rejected (`421`), non-loopback `Origin` rejected (`403`).
 
 ## Install
 

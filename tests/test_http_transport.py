@@ -1,5 +1,6 @@
 """Tests for the server's transport selection and streamable HTTP guards."""
 
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +33,7 @@ def no_network():
 
 def test_default_transport_is_stdio(no_network, monkeypatch):
     mcp_run, uvicorn_run = no_network
-    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(server.AUTH_ENV, raising=False)
 
     server.run_server([])
 
@@ -50,7 +51,7 @@ def test_parser_defaults():
 
 def test_http_path_option_sets_endpoint(no_network, monkeypatch):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
     original = server.mcp.settings.streamable_http_path
     try:
         server.run_server(["--transport", "streamable-http", "--path", "/messages"])
@@ -62,10 +63,23 @@ def test_http_path_option_sets_endpoint(no_network, monkeypatch):
 
 def test_http_refuses_relative_path(no_network, monkeypatch, capsys):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
 
     with pytest.raises(SystemExit) as exc:
         server.run_server(["--transport", "streamable-http", "--path", "mcp"])
+
+    assert exc.value.code != 0
+    assert "--path" in capsys.readouterr().err
+    uvicorn_run.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/mcp?x", "/mcp#frag"])
+def test_http_refuses_path_query_or_fragment(no_network, monkeypatch, capsys, path):
+    _, uvicorn_run = no_network
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
+
+    with pytest.raises(SystemExit) as exc:
+        server.run_server(["--transport", "streamable-http", "--path", path])
 
     assert exc.value.code != 0
     assert "--path" in capsys.readouterr().err
@@ -76,22 +90,22 @@ def test_http_refuses_relative_path(no_network, monkeypatch, capsys):
 def test_http_refuses_without_token(no_network, monkeypatch, capsys, env_value):
     _, uvicorn_run = no_network
     if env_value is None:
-        monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+        monkeypatch.delenv(server.AUTH_ENV, raising=False)
     else:
-        monkeypatch.setenv(server.TOKEN_ENV, env_value)
+        monkeypatch.setenv(server.AUTH_ENV, env_value)
 
     with pytest.raises(SystemExit) as exc:
         server.run_server(["--transport", "streamable-http"])
 
     assert exc.value.code != 0
-    assert server.TOKEN_ENV in capsys.readouterr().err
+    assert server.AUTH_ENV in capsys.readouterr().err
     uvicorn_run.assert_not_called()
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.5", "::", "example.com"])
 def test_http_refuses_non_loopback_host(no_network, monkeypatch, capsys, host):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
 
     with pytest.raises(SystemExit) as exc:
         server.run_server(["--transport", "streamable-http", "--host", host])
@@ -104,7 +118,7 @@ def test_http_refuses_non_loopback_host(no_network, monkeypatch, capsys, host):
 @pytest.mark.parametrize("host", sorted(server.LOOPBACK_HOSTS))
 def test_http_starts_on_loopback_with_token(no_network, monkeypatch, host):
     mcp_run, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
 
     server.run_server(
         ["--transport", "streamable-http", "--host", host, "--port", "9123"]
@@ -121,10 +135,19 @@ def test_http_starts_on_loopback_with_token(no_network, monkeypatch, host):
     assert uvicorn_run.call_args.kwargs["log_level"] == "warning"
 
 
+def test_http_ipv6_startup_url_is_bracketed(no_network, monkeypatch, caplog):
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
+
+    with caplog.at_level(logging.INFO, logger="mac_messages_mcp"):
+        server.run_server(["--transport", "streamable-http", "--host", "::1"])
+
+    assert "http://[::1]:8765/mcp" in caplog.text
+
+
 @pytest.mark.parametrize("port", ["0", "65536", "-1"])
 def test_http_refuses_out_of_range_port(no_network, monkeypatch, capsys, port):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(server.AUTH_ENV, TOKEN)
 
     with pytest.raises(SystemExit) as exc:
         server.run_server(["--transport", "streamable-http", "--port", port])
@@ -136,7 +159,7 @@ def test_http_refuses_out_of_range_port(no_network, monkeypatch, capsys, port):
 
 def test_http_refuses_whitespace_only_token(no_network, monkeypatch):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, "   ")
+    monkeypatch.setenv(server.AUTH_ENV, "   ")
 
     with pytest.raises(SystemExit):
         server.run_server(["--transport", "streamable-http"])
@@ -146,7 +169,7 @@ def test_http_refuses_whitespace_only_token(no_network, monkeypatch):
 
 def test_http_strips_env_token_whitespace(no_network, monkeypatch):
     _, uvicorn_run = no_network
-    monkeypatch.setenv(server.TOKEN_ENV, f"  {TOKEN}\n")
+    monkeypatch.setenv(server.AUTH_ENV, f"  {TOKEN}\n")
 
     server.run_server(["--transport", "streamable-http"])
 
@@ -251,6 +274,18 @@ def test_http_integration_rejects_foreign_host_with_valid_token(http_client):
     assert response.status_code == 421
 
 
+def test_http_integration_rejects_foreign_origin_with_valid_token(http_client):
+    headers = {
+        **_MCP_HEADERS,
+        "Authorization": f"Bearer {TOKEN}",
+        "Origin": "http://evil.example",
+    }
+
+    response = http_client.post("/mcp", json=_INITIALIZE, headers=headers)
+
+    assert response.status_code == 403
+
+
 def test_http_integration_valid_token_initializes(http_client):
     headers = {**_MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
 
@@ -274,7 +309,14 @@ def _new_session(http_client) -> str:
     return session_id
 
 
-def _call_tool(http_client, session_id: str, name: str, arguments: dict) -> None:
+def _call_tool(
+    http_client,
+    session_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    request_id: int = 2,
+) -> None:
     headers = {
         **_MCP_HEADERS,
         "Authorization": f"Bearer {TOKEN}",
@@ -282,12 +324,43 @@ def _call_tool(http_client, session_id: str, name: str, arguments: dict) -> None
     }
     payload = {
         "jsonrpc": "2.0",
-        "id": 2,
+        "id": request_id,
         "method": "tools/call",
         "params": {"name": name, "arguments": arguments},
     }
     response = http_client.post("/mcp", json=payload, headers=headers)
     assert response.status_code == 200, response.text
+
+
+def test_retried_send_with_same_request_id_runs_once(http_client):
+    arguments = {"recipient": "+10000000001", "message": "hello"}
+    with patch("mac_messages_mcp.server.send_message", return_value="Sent") as send:
+        session_id = _new_session(http_client)
+
+        _call_tool(
+            http_client,
+            session_id,
+            "tool_send_message",
+            arguments,
+            request_id=77,
+        )
+        _call_tool(
+            http_client,
+            session_id,
+            "tool_send_message",
+            arguments,
+            request_id=77,
+        )
+        assert send.call_count == 1
+
+        _call_tool(
+            http_client,
+            session_id,
+            "tool_send_message",
+            arguments,
+            request_id=78,
+        )
+        assert send.call_count == 2
 
 
 def test_contact_selections_are_isolated_per_http_session(http_client):

@@ -10,6 +10,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -1307,7 +1308,33 @@ def _send_attachment_file(recipient: str, file_path: str) -> str:
     return run_applescript(command)
 
 
+# `_verify_send_in_db` correlates the outcome row by recipient, body, and
+# time, so two identical sends in flight at once can both verify against the
+# same row and report the wrong result. Serialize the send-and-verify window
+# across HTTP tool calls and the scheduler worker thread.
+_SEND_SERIAL_LOCK = threading.Lock()
+
+
 def _send_message_to_recipient(
+    recipient: str,
+    message: str,
+    contact_name: str | None = None,
+    *,
+    group_chat: bool = False,
+    attachment_paths: Sequence[str] = (),
+) -> str:
+    """Send one message while holding the process-wide send/verify lock."""
+    with _SEND_SERIAL_LOCK:
+        return _send_message_to_recipient_unlocked(
+            recipient,
+            message,
+            contact_name,
+            group_chat=group_chat,
+            attachment_paths=attachment_paths,
+        )
+
+
+def _send_message_to_recipient_unlocked(
     recipient: str,
     message: str,
     contact_name: str | None = None,

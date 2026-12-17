@@ -521,7 +521,7 @@ dev = [
 requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.10.0" },
-    { name = "mcp", extras = ["cli"], specifier = ">=1.2.0,<2.0.0" },
+    { name = "mcp", extras = ["cli"], specifier = ">=1.10.0,<2.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "phonenumbers", specifier = ">=8.13.0" },
     { name = "pillow", specifier = ">=10.0.0" },
