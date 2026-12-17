@@ -234,6 +234,95 @@ and replace `"uvx"` with the returned absolute path. Homebrew commonly installs
 it at `/opt/homebrew/bin/uvx` on Apple silicon and `/usr/local/bin/uvx` on Intel
 Macs.
 
+#### Optional: run over HTTP on this Mac
+
+The server can also run as one long-lived local process that MCP clients
+connect to over streamable HTTP. This helps with macOS permissions: grant Full
+Disk Access and Messages automation to that one process instead of to every
+client app that launches the server. It also isolates the MCP server from your
+clients, which then need only a URL and a token, not access to your Messages
+data.
+
+**This is not a production-grade server.** It is for local use on your own Mac
+only. Do not expose it to a network, proxy it, or tunnel it.
+
+The HTTP mode enforces these guards and refuses to start without them:
+
+- It binds only to loopback: `127.0.0.1` (default), `::1`, or `localhost`.
+- It requires a bearer token in `MAC_MESSAGES_MCP_TOKEN`. Every request
+  without `Authorization: Bearer <token>` gets `401`.
+- It rejects requests whose `Host` or `Origin` is not loopback (DNS rebinding
+  protection).
+
+Options: `--host` (default `127.0.0.1`), `--port` (default `8765`), and
+`--path` (default `/mcp`). The endpoint URL is
+`http://127.0.0.1:<port><path>`.
+
+Generate a token and start the server:
+
+```bash
+export MAC_MESSAGES_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+uvx mac-messages-mcp --transport streamable-http --port 8765
+```
+
+To keep it running across logins, use a launchd agent. Save this as
+`~/Library/LaunchAgents/com.example.mac-messages-mcp.plist`, replacing the
+token and the `uvx` path (`which uvx`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.mac-messages-mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/uvx</string>
+    <string>mac-messages-mcp</string>
+    <string>--transport</string>
+    <string>streamable-http</string>
+    <string>--port</string>
+    <string>8765</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MAC_MESSAGES_MCP_TOKEN</key>
+    <string>REPLACE_WITH_YOUR_TOKEN</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/tmp/mac-messages-mcp.log</string>
+</dict>
+</plist>
+```
+
+The plist holds the token, so make it readable only by you, then load it:
+
+```bash
+chmod 600 ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.mac-messages-mcp.plist
+```
+
+Grant Full Disk Access to the binary that launchd runs (the `uvx`-managed
+Python), not to your terminal.
+
+Claude Code connects with an `http` entry. Export the same token in the shell
+that starts Claude Code, then add this under `mcpServers` in `~/.claude.json`:
+
+```json
+"mac-messages": {
+  "type": "http",
+  "url": "http://127.0.0.1:8765/mcp",
+  "headers": {
+    "Authorization": "Bearer ${MAC_MESSAGES_MCP_TOKEN}"
+  }
+}
+```
+
 ### 4. Verify the connection
 
 Ask your client to call `tool_check_db_access`, then `tool_check_addressbook`.
@@ -454,6 +543,9 @@ AppleScript into Messages.app. Model-facing payloads pass through
 - The server does not upload, mirror, index, or maintain its own message
   archive.
 - Results are written to the local MCP stdio connection started by your client.
+  The optional HTTP mode is local-only and not production-grade: loopback
+  bind, a required bearer token compared in constant time, and Host/Origin
+  checks.
 - Messages/Contacts-derived tool and resource output is structurally
   neutralized (embedded newlines and ASCII controls cannot form extra
   transcript lines; invisible, format, and bidi characters are shown as
