@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional streamable HTTP transport: `mac-messages-mcp --transport streamable-http [--host] [--port 8765] [--path /mcp]`. Local use only: loopback bind, bearer token from `MAC_MESSAGES_MCP_TOKEN` (constant-time compare), Host/Origin checks. Not a production-grade server. Stdio stays the default.
+- The test suite now fails any test that spawns `osascript` unmocked, so tests cannot drive the real Messages app.
 - Added an agent skill (`.claude/skills/mac-messages/SKILL.md`) that documents when and how to call each MCP tool, plus a README section on installing it for another project or agent.
 - Added `mac-messages-cli`, a terminal interface for the local Messages and Contacts databases: `recent`, `search`, `contact`, `contacts`, `chats`, `attachments`, `attachment`, `send`, and `check`. It reads and writes the same data as the MCP server under the same macOS permissions. `send` prompts for confirmation and refuses to send from a non-terminal stdin unless `--yes` is passed.
 - Attachment metadata can be read without loading inline image bytes (`_describe_attachment`), which the CLI uses to print an attachment's path and optionally copy the file.

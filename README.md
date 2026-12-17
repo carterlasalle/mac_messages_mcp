@@ -234,6 +234,13 @@ and replace `"uvx"` with the returned absolute path. Homebrew commonly installs
 it at `/opt/homebrew/bin/uvx` on Apple silicon and `/usr/local/bin/uvx` on Intel
 Macs.
 
+#### Optional: run over HTTP on this Mac
+
+Experimental: run one long-lived local server that clients reach by URL and
+token, with macOS privacy access granted to that process only. Not
+production-grade; local use only. Setup script, launchd, and client config:
+[docs/http-server.md](docs/http-server.md).
+
 ### 4. Verify the connection
 
 Ask your client to call `tool_check_db_access`, then `tool_check_addressbook`.
@@ -454,6 +461,9 @@ AppleScript into Messages.app. Model-facing payloads pass through
 - The server does not upload, mirror, index, or maintain its own message
   archive.
 - Results are written to the local MCP stdio connection started by your client.
+  The optional HTTP mode is local-only and not production-grade: loopback
+  bind, a required bearer token compared in constant time, and Host/Origin
+  checks.
 - Messages/Contacts-derived tool and resource output is structurally
   neutralized (embedded newlines and ASCII controls cannot form extra
   transcript lines; invisible, format, and bidi characters are shown as
