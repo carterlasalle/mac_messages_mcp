@@ -334,6 +334,64 @@ def test_jpeg_returns_path_and_image(mock_query):
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
+def test_heic_inline_conversion_is_disabled_by_default(
+    mock_query,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", raising=False)
+    attachment = tmp_path / "photo.heic"
+    attachment.write_bytes(b"not-a-real-heic")
+    mock_query.return_value = [
+        make_attachment_row(
+            rowid=42,
+            filename=str(attachment),
+            mime_type="image/heic",
+            transfer_name="photo.heic",
+            total_bytes=15,
+        ),
+    ]
+    with patch("mac_messages_mcp.messages._convert_heic_to_png") as convert:
+        result = get_attachment(42)
+
+    assert isinstance(result, str)
+    assert "disabled" in result.lower()
+    assert "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1" in result
+    convert.assert_not_called()
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_heic_inline_conversion_requires_explicit_opt_in(
+    mock_query,
+    tmp_path,
+    monkeypatch,
+):
+    from mcp.server.fastmcp import Image
+
+    monkeypatch.setenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", "1")
+    attachment = tmp_path / "photo.heic"
+    attachment.write_bytes(b"not-a-real-heic")
+    mock_query.return_value = [
+        make_attachment_row(
+            rowid=42,
+            filename=str(attachment),
+            mime_type="image/heic",
+            transfer_name="photo.heic",
+            total_bytes=15,
+        ),
+    ]
+    with patch(
+        "mac_messages_mcp.messages._heic_to_png_bytes",
+        return_value=b"png-bytes",
+    ) as convert:
+        result = get_attachment(42)
+
+    assert isinstance(result, list)
+    assert any(isinstance(item, Image) for item in result)
+    convert.assert_called_once()
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
 def test_describe_attachment_returns_summary_and_path(mock_query, tmp_path):
     attachment = tmp_path / "invitation.pdf"
     attachment.write_bytes(b"%PDF-1.4\n")

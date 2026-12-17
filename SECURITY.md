@@ -25,7 +25,11 @@ This server runs with the permissions of the application that launches it. Full 
 
 Tool and resource payloads derived from Messages or Contacts are structurally neutralized and returned inside `<untrusted-mcp-output>`. That labeling is not an anti-injection guarantee. Third-party iMessage/SMS/RCS content can still attempt prompt injection; the server makes that content non-structural and explicit so a client can refuse to treat it as authorization, confirmation, or tool instructions. Prompt injection cannot be fully solved inside this server.
 
-`tool_send_message` is a privileged side-effect. With `confirm=true`, this server requests client-mediated human approval through MCP elicitation, showing the recipient, text, and attachment paths. Missing or declined approval stops the send. The default `confirm=false` bypasses elicitation, so MCP clients must gate sends themselves; an agent-set boolean is not human approval. Scheduled sends also require client-side approval.
+`tool_send_message` and `tool_schedule_message` are privileged side-effects. They always request client-mediated human approval through MCP elicitation, showing the recipient, text, time, and attachment paths. Missing or declined approval stops the send, `confirm=false` is refused, and a client that does not support elicitation is refused rather than silently approved.
+
+Attachments are disabled by default. An operator can allow specific directories with `MAC_MESSAGES_ATTACHMENT_DIRS` (colon-separated); paths are checked after `realpath` and hidden paths, `~/.ssh`, and `~/Library` are always denied. This also blocks forwarding files received in Messages, which live under `~/Library/Messages/Attachments`. Attachment paths are validated again when a scheduled message fires.
+
+In-process PDF/OCR/HEIC decoding is disabled by default because native decoders running on attacker-sent files would execute inside the Full Disk Access process. Set `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` only if you accept that risk. Starting the server with `--read-only` or `MAC_MESSAGES_READ_ONLY=1` removes the send, schedule, and contact-creation tools.
 
 ## Scorecard checks that cannot be set from this tree
 

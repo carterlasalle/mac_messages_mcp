@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rather than faking them.
 
 ### Security
+- `tool_send_message` and `tool_schedule_message` now always require human approval through MCP elicitation and refuse `confirm=false`; clients without elicitation support are refused instead of sending.
+- Outgoing attachments are disabled by default. `MAC_MESSAGES_ATTACHMENT_DIRS` lists allowed directories; paths are checked after `realpath`, and hidden paths, `~/.ssh`, and `~/Library` are always denied. Scheduled jobs re-validate attachments at send time.
+- Added `--read-only` / `MAC_MESSAGES_READ_ONLY=1` server mode that removes send, schedule, and contact-creation tools.
+- In-process PDF, image OCR, and HEIC attachment decoding is disabled by default; set `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` to opt in.
 - GitHub Actions workflows now declare read-only `GITHUB_TOKEN` permissions at the workflow level and grant write scopes only on the jobs that upload SARIF, submit SBOMs, comment on PRs, or publish releases.
 - Contact/message text cleaning no longer uses a regex character class spanning U+24C2–U+1F251, which CodeQL flagged as an overly permissive range and which also stripped CJK.
 - The MCPB builder fetches `uv` over HTTPS with an allowlisted redirect host set instead of `urllib.request.urlopen`.

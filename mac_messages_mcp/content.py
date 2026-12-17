@@ -5,7 +5,9 @@
 MIME type, dates). This module adds a best-effort full-text scan of the
 attachment files themselves: plain text is read directly, PDFs are text
 extracted with ``pypdf`` when installed, and images are OCR'd with
-``pytesseract``/``tesseract`` when available.
+``pytesseract``/``tesseract`` when available. In-process PDF/OCR decoding is
+off by default because the server holds Full Disk Access; setting
+``MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1`` opts back in.
 
 Every step degrades gracefully: unreadable files are counted, unsupported
 types are counted, and missing optional dependencies never raise. Output is
@@ -178,6 +180,8 @@ def _read_text_file(path: str, max_file_bytes: int) -> tuple[str | None, str | N
 
 def _read_pdf_file(path: str) -> tuple[str | None, str | None]:
     """Extract text from the first pages of a PDF, or explain the skip."""
+    if not messages.attachment_parsing_allowed():
+        return None, "parsing_disabled"
     try:
         import pypdf  # type: ignore[import-untyped]
     except ImportError:
@@ -197,6 +201,8 @@ def _read_pdf_file(path: str) -> tuple[str | None, str | None]:
 
 def _read_image_file(path: str) -> tuple[str | None, str | None]:
     """OCR an image when tesseract is available, or explain the skip."""
+    if not messages.attachment_parsing_allowed():
+        return None, "parsing_disabled"
     try:
         import pytesseract  # type: ignore[import-untyped]
 
@@ -225,7 +231,8 @@ def _extract_attachment_text(
 
     Returns ``(text, skip_reason)``. ``text`` is None when the row could not
     be extracted; ``skip_reason`` is one of ``unreadable``,
-    ``pdf_unsupported``, ``ocr_unsupported`` or ``unsupported_type``.
+    ``parsing_disabled``, ``pdf_unsupported``, ``ocr_unsupported`` or
+    ``unsupported_type``.
     """
     mime = (mime_type or "").lower()
     suffix = Path(path).suffix.lstrip(".").lower()
@@ -301,6 +308,10 @@ def _format_skip_line(skipped: dict[str, int]) -> str | None:
         parts.append(f"{skipped['pdf_unsupported']} pdf (pypdf not installed)")
     if skipped["ocr_unsupported"]:
         parts.append(f"{skipped['ocr_unsupported']} image (pytesseract not installed)")
+    if skipped["parsing_disabled"]:
+        parts.append(
+            f"{skipped['parsing_disabled']} pdf/image (in-process decoder disabled)"
+        )
     if skipped["unsupported_type"]:
         parts.append(f"{skipped['unsupported_type']} unsupported type(s)")
     if skipped["unreadable"]:
@@ -316,6 +327,11 @@ def _format_skip_line(skipped: dict[str, int]) -> str | None:
         hints.append(
             "Install OCR support with: pip install pytesseract and "
             "the tesseract binary.",
+        )
+    if skipped["parsing_disabled"]:
+        hints.append(
+            "In-process PDF/image decoding is off by default; set "
+            f"{messages.ATTACHMENT_PARSING_ENV}=1 to enable it.",
         )
     if hints:
         line += " " + " ".join(hints)
@@ -337,8 +353,10 @@ def search_attachment_contents(
 
     Text-like files are read directly, PDFs are text extracted with ``pypdf``
     when installed, and images are OCR'd when ``pytesseract`` and the
-    tesseract binary are available. Missing files and unsupported types are
-    counted and reported but never abort the search.
+    tesseract binary are available. PDF/image decoding requires
+    ``MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1`` because it runs native decoders
+    on untrusted files inside the Full Disk Access process. Missing files and
+    unsupported types are counted and reported but never abort the search.
 
     Args:
         query: Case-insensitive substring to look for.
@@ -380,6 +398,7 @@ def search_attachment_contents(
         "missing": 0,
         "pdf_unsupported": 0,
         "ocr_unsupported": 0,
+        "parsing_disabled": 0,
         "unsupported_type": 0,
         "unreadable": 0,
     }

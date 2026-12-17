@@ -56,9 +56,9 @@ untrusted data on the way back to the model.
 | Context | Per-message service (iMessage/SMS/RCS), unread and delivery state, tapbacks, and threaded replies |
 | Contacts | Fuzzy contact lookup by approximate name, send-ready phone numbers, and contact creation |
 | Group chats | Named group chat discovery with stable chat IDs reused for reads and sends |
-| Sending | iMessage with SMS/RCS fallback, file attachments, optional human approval through MCP elicitation, and iMessage reachability checks |
+| Sending | iMessage with SMS/RCS fallback, file attachments, required human approval through MCP elicitation, and iMessage reachability checks |
 | Scheduling | Queue a message for later delivery while the server process stays alive |
-| Attachments | Metadata search, best-effort text/PDF content search, inline images (HEIC converted to PNG), and local paths for larger or non-image files |
+| Attachments | Metadata search, best-effort text/PDF content search (PDF/OCR opt-in), inline images (HEIC conversion opt-in), and local paths for larger or non-image files |
 | Diagnostics | Messages and Contacts database permission checks from inside the MCP client |
 | Privacy | Read-only SQLite access, no message archive of its own, and a structural untrusted-output boundary |
 
@@ -318,7 +318,7 @@ this.
 | `tool_check_db_access`             | Diagnose access to `~/Library/Messages/chat.db`                                                                     | Read-only                       |
 | `tool_check_contacts`              | Return a contact count and a small sample                                                                           | Read-only                       |
 | `tool_check_addressbook`           | Diagnose Contacts/AddressBook database access                                                                       | Read-only                       |
-| `tool_send_message`                | Send one direct or group message through Messages.app, optionally with file attachments and elicitation approval    | **Sends a real message**        |
+| `tool_send_message`                | Send one direct or group message through Messages.app, optionally with file attachments; requires human elicitation approval | **Sends a real message**        |
 | `tool_create_contact`              | Create one Contacts.app entry with a phone number                                                                   | **Changes Contacts**            |
 | `tool_schedule_message`            | Queue a message for later delivery while this server process runs                                                   | **Sends a real message later**  |
 | `tool_list_scheduled_messages`     | List the in-process scheduled-message queue and its status                                                          | Read-only                       |
@@ -417,10 +417,29 @@ Attachment access is deliberately split into three steps:
 2. `tool_search_attachments` searches metadata without loading file contents.
 3. `tool_get_attachment` fetches one selected attachment.
 
-Images up to 5 MB are returned inline by default. HEIC images are converted to
-PNG. Larger images, PDFs, video, and audio are returned as local filesystem
-paths so the MCP client can decide whether to open them. Stickers, link-preview
-payloads, and `.pluginPayloadAttachment` containers are filtered out.
+Images up to 5 MB are returned inline by default. HEIC images are returned as
+local paths unless `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` is set, because
+decoding attacker-sent files happens inside the Full Disk Access process. Larger
+images, PDFs, video, and audio are returned as local filesystem paths so the MCP
+client can decide whether to open them. PDF text extraction and image OCR in
+`tool_search_attachment_contents` likewise require that opt-in. Stickers,
+link-preview payloads, and `.pluginPayloadAttachment` containers are filtered
+out.
+
+### Sending and attachment policy
+
+- `tool_send_message` and `tool_schedule_message` always ask the human to
+  approve through MCP elicitation. If the client does not support elicitation,
+  nothing is sent or scheduled. `confirm=false` is refused.
+- Sending attachments is disabled by default. Set
+  `MAC_MESSAGES_ATTACHMENT_DIRS` to a colon-separated list of directories that
+  may be attached. Paths are checked after `realpath`, and hidden files or
+  directories, `~/.ssh`, and `~/Library` are always denied.
+- Scheduled attachments are validated again when the job is due.
+- Start the server with `--read-only` (or set `MAC_MESSAGES_READ_ONLY=1`) to
+  remove `tool_send_message`, `tool_schedule_message`,
+  `tool_list_scheduled_messages`, `tool_cancel_scheduled_message`, and
+  `tool_create_contact`; only read tools remain.
 
 ## Architecture
 
@@ -465,9 +484,15 @@ AppleScript into Messages.app. Model-facing payloads pass through
 - Attachment bytes are returned only after an explicit fetch and are
   size-limited for inline images. Filename, MIME, path, and other metadata
   text is neutralized with the same boundary; image payloads are preserved.
-- Sending is isolated in `tool_send_message`, escapes AppleScript inputs, and
-  uses a bounded execution timeout. This server does not perform human
-  confirmation; the MCP client must gate sends.
+  PDF/OCR/HEIC decoding is off by default
+  (`MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` opts in).
+- Sending is isolated in `tool_send_message` and `tool_schedule_message`,
+  escapes AppleScript inputs, and uses a bounded execution timeout. Both
+  require human approval through MCP elicitation and fail closed when the client
+  cannot ask; outgoing attachments are disabled unless
+  `MAC_MESSAGES_ATTACHMENT_DIRS` allows their directory, with hidden paths,
+  `~/.ssh`, and `~/Library` always denied. `--read-only` removes all write
+  tools.
 - Full Disk Access is broader than Messages access. Grant it only to MCP clients
   you trust and review the destination before approving a send.
 
@@ -690,12 +715,14 @@ or fixtures.
 
 ### Sending a testing-log ZIP
 
-The current `tool_send_message` already accepts `attachment_paths`. Paths must
-exist on the Mac running the server, not in a cloud worker. For a reviewed send,
-pass the verified recipient, the exact text, `attachment_paths=["/absolute/path/logs.zip"]`,
-and `confirm=true`. The confirmation lists the files; missing approval or an
-unsupported elicitation client stops the send. Clients must still gate all send
-tools, including calls with `confirm=false` and scheduled sends.
+`tool_send_message` accepts `attachment_paths`. Paths must exist on the Mac
+running the server, not in a cloud worker, and their directory must be listed in
+`MAC_MESSAGES_ATTACHMENT_DIRS` (attachments are disabled when it is unset). For
+a reviewed send, pass the verified recipient, the exact text, and
+`attachment_paths=["/absolute/path/logs.zip"]`. The confirmation lists the
+files; missing approval or an unsupported elicitation client stops the send.
+Scheduled sends ask for the same approval when scheduled and re-validate the
+files when they fire.
 
 Attachments support individual iMessage recipients only. They have no SMS/RCS
 fallback. A successful AppleScript call means the file was submitted to Messages,
