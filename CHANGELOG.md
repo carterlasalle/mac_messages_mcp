@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or marking a message read; or saving drafts. The server refuses those requests
   rather than faking them.
 
+### Fixed
+- `send_message` now falls back to the SMS/RCS account when Messages accepts
+  an iMessage send and then fails asynchronously (Messages error 22, e.g. a
+  phone number not registered with iMessage), instead of reporting failure.
+  Previously the SMS fallback only ran when AppleScript raised an error.
+
 ### Security
 - GitHub Actions workflows now declare read-only `GITHUB_TOKEN` permissions at the workflow level and grant write scopes only on the jobs that upload SARIF, submit SBOMs, comment on PRs, or publish releases.
 - Contact/message text cleaning no longer uses a regex character class spanning U+24C2–U+1F251, which CodeQL flagged as an overly permissive range and which also stripped CJK.

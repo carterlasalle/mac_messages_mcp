@@ -1377,6 +1377,18 @@ def _send_message_to_recipient(
             with suppress(OSError):
                 Path(file_path).unlink()
 
+    # Messages can accept an iMessage handoff and then fail asynchronously
+    # (e.g. error 22 for a number with no iMessage registration). In that case
+    # retry through the SMS/RCS account before reporting a failure.
+    if (
+        not group_chat
+        and result.startswith("Error:")
+        and any(ch.isdigit() for ch in recipient)
+    ):
+        sms_result = _send_message_sms(recipient, message, contact_name)
+        if not sms_result.startswith("Error:"):
+            result = sms_result
+
     if attachment_notes:
         result += " Attachments: " + "; ".join(attachment_notes)
     return result
@@ -2646,13 +2658,18 @@ def _send_message_direct(
         return f"Error sending message: {result[6:]}"
     status = result.strip()
     if status in {"success:iMessage", "success"}:
-        return _report_send_outcome(
+        outcome = _report_send_outcome(
             recipient,
             display_name,
             "iMessage",
             sent_at,
             message,
         )
+        if outcome.startswith("Error:") and any(ch.isdigit() for ch in recipient):
+            sms_result = _send_message_sms(recipient, message, contact_name)
+            if not sms_result.startswith("Error:"):
+                return sms_result
+        return outcome
     if status == "success:SMS":
         return _report_send_outcome(
             recipient,
