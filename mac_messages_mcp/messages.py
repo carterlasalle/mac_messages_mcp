@@ -37,6 +37,85 @@ logger = logging.getLogger(__name__)
 
 _APPLESCRIPT_TIMEOUT_SECONDS = 30
 
+# Process-level security switches. Read dynamically so CLI flags, tests, and
+# the scheduler all observe the same policy.
+READ_ONLY_ENV = "MAC_MESSAGES_READ_ONLY"
+ATTACHMENT_DIRS_ENV = "MAC_MESSAGES_ATTACHMENT_DIRS"
+ATTACHMENT_PARSING_ENV = "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING"
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_read_only() -> bool:
+    """Return True when sending and contact creation are disabled."""
+    return _env_flag(READ_ONLY_ENV)
+
+
+def attachment_parsing_allowed() -> bool:
+    """Return True only when in-process attachment decoding was enabled."""
+    return _env_flag(ATTACHMENT_PARSING_ENV)
+
+
+def _allowed_attachment_roots() -> tuple[Path, ...]:
+    """Return the resolved directories configured as the attachment allowlist.
+
+    An unset or empty ``MAC_MESSAGES_ATTACHMENT_DIRS`` means attachments are
+    disabled; invalid or non-directory entries are ignored (fail closed).
+    """
+    configured = os.environ.get(ATTACHMENT_DIRS_ENV, "")
+    roots: list[Path] = []
+    for raw in configured.split(os.pathsep):
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            root = Path(entry).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if root.is_dir():
+            roots.append(root)
+    return tuple(roots)
+
+
+def _attachment_denied_reason(
+    raw_path: Path,
+    resolved_path: Path,
+    home: Path,
+) -> str | None:
+    """Return why a path is always denied, or None when not on the deny list."""
+    try:
+        home = home.resolve(strict=False)
+    except (OSError, RuntimeError):
+        pass
+    for label, denied_root in (
+        ("~/.ssh", home / ".ssh"),
+        ("~/Library", home / "Library"),
+    ):
+        try:
+            denied = denied_root.resolve(strict=False)
+        except (OSError, RuntimeError):
+            denied = denied_root
+        for candidate in (raw_path, resolved_path):
+            if candidate == denied or candidate.is_relative_to(denied):
+                return f"paths under {label} are never allowed"
+    for candidate in (raw_path, resolved_path):
+        if candidate.is_relative_to(home):
+            relative = candidate.relative_to(home)
+            if any(part.startswith(".") for part in relative.parts):
+                return "hidden files and directories (dotfiles) are never allowed"
+    return None
+
+
+def _has_hidden_relative_component(path: Path, root: Path) -> bool:
+    """Return True when any component below an allowed root is a dotfile/dir."""
+    if not path.is_relative_to(root):
+        return False
+    relative = path.relative_to(root)
+    return any(part.startswith(".") for part in relative.parts)
+
+
 _FULL_DISK_ACCESS_HINT = (
     "PLEASE TELL THE USER TO GRANT FULL DISK ACCESS TO THE TERMINAL "
     "APPLICATION(CURSOR, TERMINAL, CLAUDE, ETC.) AND RESTART THE "
@@ -867,6 +946,9 @@ def send_message(
         Success or error message
 
     """
+    if is_read_only():
+        return "Error: server is read-only; sending messages is disabled."
+
     # Convert to string to ensure phone numbers work properly
     recipient = str(recipient).strip()
 
@@ -995,6 +1077,8 @@ def create_contact(name: str, phone: str, *, label: str = "mobile") -> str:
     with an existing card: calling it twice for the same person creates two
     entries.
     """
+    if is_read_only():
+        return "Error: server is read-only; creating contacts is disabled."
     name = str(name).strip()
     if not name:
         return "Error: name cannot be empty."
@@ -1248,18 +1332,55 @@ def _prepare_attachment_paths(
 ) -> tuple[list[str], str | None]:
     """Validate and resolve local files to send as attachments.
 
-    Returns ``(paths, error)``. Every path is checked before the first byte is
-    sent, so an invalid path cannot leave a partially-delivered message behind.
+    Attachments are disabled unless ``MAC_MESSAGES_ATTACHMENT_DIRS`` lists one
+    or more allowed directories. Paths are checked after ``realpath`` against
+    the allowlist, and hidden paths plus ``~/.ssh`` and ``~/Library`` are always
+    denied so received attachments cannot be forwarded and local secrets cannot
+    be exfiltrated. Returns ``(paths, error)``. Every path is checked before the
+    first byte is sent, so an invalid path cannot leave a partially-delivered
+    message behind.
     """
     if not attachment_paths:
         return [], None
+    roots = _allowed_attachment_roots()
+    if not roots:
+        return [], (
+            "Error: attachment not allowed: attachments are disabled by default; "
+            f"set {ATTACHMENT_DIRS_ENV} to one or more allowed directories."
+        )
+    home = Path.home()
     resolved: list[str] = []
     for raw in attachment_paths:
         path = Path(str(raw)).expanduser()
+        raw_abs = Path(os.path.abspath(str(path)))
         try:
             resolved_path = path.resolve(strict=True)
-        except OSError:
+        except (OSError, RuntimeError):
             return [], f"Error: attachment not found: {raw}"
+        denied = _attachment_denied_reason(raw_abs, resolved_path, home)
+        if denied is not None:
+            return [], f"Error: attachment not allowed: {raw} ({denied})"
+        matched_root = next(
+            (
+                root
+                for root in roots
+                if resolved_path == root or resolved_path.is_relative_to(root)
+            ),
+            None,
+        )
+        if matched_root is None:
+            return [], (
+                f"Error: attachment not allowed: {raw} is outside "
+                f"{ATTACHMENT_DIRS_ENV}."
+            )
+        if _has_hidden_relative_component(
+            raw_abs,
+            matched_root,
+        ) or _has_hidden_relative_component(resolved_path, matched_root):
+            return [], (
+                f"Error: attachment not allowed: {raw} (hidden files and "
+                "directories (dotfiles) are never allowed)"
+            )
         if not resolved_path.is_file():
             return [], f"Error: attachment is not a regular file: {raw}"
         resolved.append(str(resolved_path))
@@ -3419,6 +3540,14 @@ def get_attachment(
     raw = Path(path).read_bytes()
 
     if mime in {"image/heic", "image/heif"}:
+        if not attachment_parsing_allowed():
+            return (
+                f"{metadata_text}\n"
+                "HEIC inline conversion is disabled because decoding untrusted "
+                "attachments in-process is off by default. Read the file directly "
+                "from path above, or set "
+                f"{ATTACHMENT_PARSING_ENV}=1 to enable it."
+            )
         png = _heic_to_png_bytes(raw)
         if png is None:
             return (

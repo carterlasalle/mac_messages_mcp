@@ -202,3 +202,47 @@ def test_db_error_surfaces(mock_query):
     result = search_attachment_contents("needle")
 
     assert "Error querying attachments: disk error" in result
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_pdf_and_image_parsing_disabled_by_default(
+    mock_query,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", raising=False)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"\x89PNG\r\n")
+    mock_query.return_value = [
+        make_attachment_row(
+            rowid=1,
+            filename=str(pdf),
+            transfer_name="doc.pdf",
+            mime_type="application/pdf",
+            uti="com.adobe.pdf",
+        ),
+        make_attachment_row(
+            rowid=2,
+            filename=str(image),
+            transfer_name="photo.png",
+            mime_type="image/png",
+            uti="public.png",
+        ),
+    ]
+
+    result = search_attachment_contents("needle")
+
+    assert "No attachment contents matched" in result
+    assert "2 pdf/image (in-process decoder disabled)" in result
+    assert "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1" in result
+
+
+def test_parser_helpers_refuse_decoding_without_opt_in(monkeypatch):
+    from mac_messages_mcp.content import _read_image_file, _read_pdf_file
+
+    monkeypatch.delenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", raising=False)
+
+    assert _read_pdf_file("/unused.pdf") == (None, "parsing_disabled")
+    assert _read_image_file("/unused.png") == (None, "parsing_disabled")

@@ -15,7 +15,10 @@ import pytest
 
 from mac_messages_mcp.messages import create_contact, send_message
 from mac_messages_mcp.server import (
+    _dispatch_scheduled_message,
+    configure_read_only,
     draft_reply,
+    mcp,
     scheduler,
     summarize_recent_messages,
     tool_cancel_scheduled_message,
@@ -35,6 +38,9 @@ def isolated_messages_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "Library" / "Messages").mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("MAC_MESSAGES_ATTACHMENT_DIRS", str(tmp_path))
+    monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
+    monkeypatch.delenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -285,13 +291,30 @@ def test_send_tool_refuses_when_elicitation_is_unsupported():
     send.assert_not_called()
 
 
-def test_send_tool_defaults_to_sending_without_asking():
+def test_send_tool_defaults_to_requiring_confirmation():
     with patch("mac_messages_mcp.server.send_message", return_value="sent") as send:
         result = asyncio.run(tool_send_message(recipient="+15551234567", message="hi"))
 
-    assert "sent" in result
-    send.assert_called_once()
-    assert "attachment_paths" in send.call_args.kwargs
+    assert "no MCP request context" in result
+    assert "Nothing was sent" in result
+    send.assert_not_called()
+
+
+def test_send_tool_refuses_confirm_false_even_with_context():
+    ctx = _FakeContext(_approval("accept", True))
+    with patch("mac_messages_mcp.server.send_message", return_value="sent") as send:
+        result = asyncio.run(
+            tool_send_message(
+                recipient="+15551234567",
+                message="hi",
+                confirm=False,
+                ctx=ctx,
+            ),
+        )
+
+    assert "unconfirmed sends are disabled" in result
+    assert ctx.elicited is None
+    send.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -300,11 +323,15 @@ def test_send_tool_defaults_to_sending_without_asking():
 
 
 def test_schedule_list_and_cancel_round_trip():
+    ctx = _FakeContext(_approval("accept", True))
     try:
-        created = tool_schedule_message(
-            recipient="+15551234567",
-            message="later",
-            send_at="2099-01-01T00:00:00+00:00",
+        created = asyncio.run(
+            tool_schedule_message(
+                recipient="+15551234567",
+                message="later",
+                send_at="2099-01-01T00:00:00+00:00",
+                ctx=ctx,
+            ),
         )
         assert "Scheduled msg-" in created
         match = re.search(r"msg-\d+", created)
@@ -322,23 +349,112 @@ def test_schedule_list_and_cancel_round_trip():
 
 
 def test_schedule_rejects_a_bad_timestamp():
-    result = tool_schedule_message(
-        recipient="+15551234567",
-        message="later",
-        send_at="tomorrow",
+    result = asyncio.run(
+        tool_schedule_message(
+            recipient="+15551234567",
+            message="later",
+            send_at="tomorrow",
+        ),
     )
 
     assert "send_at must be an ISO 8601 timestamp" in result
 
 
 def test_schedule_rejects_empty_content():
-    result = tool_schedule_message(
-        recipient="+15551234567",
-        message="",
-        send_at="2099-01-01T00:00:00+00:00",
+    result = asyncio.run(
+        tool_schedule_message(
+            recipient="+15551234567",
+            message="",
+            send_at="2099-01-01T00:00:00+00:00",
+        ),
     )
 
     assert "Error scheduling message" in result
+
+
+def test_schedule_requires_confirmation_and_context():
+    with patch("mac_messages_mcp.server.scheduler.schedule") as schedule:
+        result = asyncio.run(
+            tool_schedule_message(
+                recipient="+15551234567",
+                message="later",
+                send_at="2099-01-01T00:00:00+00:00",
+            ),
+        )
+
+    assert "no MCP request context" in result
+    schedule.assert_not_called()
+
+
+def test_schedule_refuses_confirm_false():
+    ctx = _FakeContext(_approval("accept", True))
+    with patch("mac_messages_mcp.server.scheduler.schedule") as schedule:
+        result = asyncio.run(
+            tool_schedule_message(
+                recipient="+15551234567",
+                message="later",
+                send_at="2099-01-01T00:00:00+00:00",
+                confirm=False,
+                ctx=ctx,
+            ),
+        )
+
+    assert "unconfirmed scheduled sends are disabled" in result
+    schedule.assert_not_called()
+
+
+def test_schedule_cancelled_on_decline():
+    ctx = _FakeContext(_approval("decline"))
+    with patch("mac_messages_mcp.server.scheduler.schedule") as schedule:
+        result = asyncio.run(
+            tool_schedule_message(
+                recipient="+15551234567",
+                message="later",
+                send_at="2099-01-01T00:00:00+00:00",
+                ctx=ctx,
+            ),
+        )
+
+    assert "cancelled" in result.lower()
+    schedule.assert_not_called()
+
+
+def test_scheduled_send_revalidates_attachments_at_dispatch(tmp_path):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    doc = allowed / "report.txt"
+    doc.write_text("ok", encoding="utf-8")
+    secret = Path.home() / ".ssh" / "id_ed25519"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("PRIVATE KEY", encoding="utf-8")
+    ctx = _FakeContext(_approval("accept", True))
+    job_id = None
+    try:
+        created = asyncio.run(
+            tool_schedule_message(
+                recipient="+15551234567",
+                message="",
+                send_at="2099-01-01T00:00:00+00:00",
+                attachment_paths=[str(doc)],
+                ctx=ctx,
+            ),
+        )
+        match = re.search(r"msg-\d+", created)
+        assert match is not None, created
+        job_id = match.group(0)
+        job = next(job for job in scheduler.list() if job.id == job_id)
+        doc.unlink()
+        doc.symlink_to(secret)
+        with patch("mac_messages_mcp.messages.run_applescript") as script:
+            result = _dispatch_scheduled_message(job)
+    finally:
+        if job_id is not None:
+            scheduler.cancel(job_id)
+        scheduler.stop()
+
+    assert "not allowed" in result
+    assert "~/.ssh" in result
+    script.assert_not_called()
 
 
 def test_cancel_of_unknown_job_is_reported():
@@ -447,7 +563,11 @@ def test_partial_attachment_failure_warns_against_duplicate_retry(script, tmp_pa
     assert script.call_count == 2
 
 
-def test_attachment_confirmation_lists_files_and_requires_explicit_approval():
+def test_attachment_confirmation_lists_files_and_requires_explicit_approval(tmp_path):
+    first = tmp_path / "logs.zip"
+    second = tmp_path / "other.txt"
+    first.write_bytes(b"zip")
+    second.write_text("text", encoding="utf-8")
     ctx = _FakeContext(_approval("accept"))
     with patch("mac_messages_mcp.server.send_message") as send:
         result = asyncio.run(
@@ -455,14 +575,156 @@ def test_attachment_confirmation_lists_files_and_requires_explicit_approval():
                 recipient="+15551234567",
                 message="logs",
                 confirm=True,
-                attachment_paths=["/tmp/logs.zip", "/tmp/other.txt"],
+                attachment_paths=[str(first), str(second)],
                 ctx=ctx,
             )
         )
-    assert "/tmp/logs.zip" in ctx.elicited
-    assert "/tmp/other.txt" in ctx.elicited
+    assert str(first.resolve()) in ctx.elicited
+    assert str(second.resolve()) in ctx.elicited
     assert "cancelled" in result.lower()
     send.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Attachment policy, read-only mode, and parser defaults
+# ---------------------------------------------------------------------------
+
+
+def test_attachments_disabled_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("MAC_MESSAGES_ATTACHMENT_DIRS", raising=False)
+    doc = tmp_path / "report.txt"
+    doc.write_text("ok", encoding="utf-8")
+    with patch("mac_messages_mcp.messages._send_message_to_recipient") as dispatch:
+        result = send_message("+15551234567", "hi", attachment_paths=[str(doc)])
+
+    assert "attachments are disabled by default" in result
+    dispatch.assert_not_called()
+
+
+def test_dotfile_attachment_is_always_denied(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("SECRET=1", encoding="utf-8")
+    with patch("mac_messages_mcp.messages._send_message_to_recipient") as dispatch:
+        result = send_message("+15551234567", "hi", attachment_paths=[str(env_file)])
+
+    assert "not allowed" in result
+    assert "dotfiles" in result
+    dispatch.assert_not_called()
+
+
+def test_ssh_and_library_attachments_are_always_denied(tmp_path):
+    ssh_key = Path.home() / ".ssh" / "id_ed25519"
+    ssh_key.parent.mkdir(parents=True)
+    ssh_key.write_text("PRIVATE KEY", encoding="utf-8")
+    received = Path.home() / "Library" / "Messages" / "Attachments" / "evil.pdf"
+    received.parent.mkdir(parents=True)
+    received.write_bytes(b"%PDF-1.4")
+
+    with patch("mac_messages_mcp.messages._send_message_to_recipient") as dispatch:
+        ssh_result = send_message(
+            "+15551234567",
+            "hi",
+            attachment_paths=[str(ssh_key)],
+        )
+        library_result = send_message(
+            "+15551234567",
+            "hi",
+            attachment_paths=[str(received)],
+        )
+
+    assert "~/.ssh" in ssh_result
+    assert "~/Library" in library_result
+    dispatch.assert_not_called()
+
+
+def test_symlink_outside_allowlist_is_denied(tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.setenv("MAC_MESSAGES_ATTACHMENT_DIRS", str(allowed))
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET", encoding="utf-8")
+    link = allowed / "link.txt"
+    link.symlink_to(secret)
+    with patch("mac_messages_mcp.messages._send_message_to_recipient") as dispatch:
+        result = send_message("+15551234567", "hi", attachment_paths=[str(link)])
+
+    assert "not allowed" in result
+    assert "MAC_MESSAGES_ATTACHMENT_DIRS" in result
+    dispatch.assert_not_called()
+
+
+def test_send_tool_rejects_disallowed_attachment_before_elicitation(
+    tmp_path,
+    monkeypatch,
+):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.setenv("MAC_MESSAGES_ATTACHMENT_DIRS", str(allowed))
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET", encoding="utf-8")
+    ctx = _FakeContext(_approval("accept", True))
+    with patch("mac_messages_mcp.server.send_message") as send:
+        result = asyncio.run(
+            tool_send_message(
+                recipient="+15551234567",
+                message="hi",
+                attachment_paths=[str(secret)],
+                ctx=ctx,
+            ),
+        )
+
+    assert "not allowed" in result
+    assert ctx.elicited is None
+    send.assert_not_called()
+
+
+def test_read_only_core_functions_refuse_writes(monkeypatch):
+    monkeypatch.setenv("MAC_MESSAGES_READ_ONLY", "1")
+    with patch("mac_messages_mcp.messages.run_applescript") as script:
+        send_result = send_message("+15551234567", "hi")
+        contact_result = create_contact("Ada", "+15551234567")
+
+    assert "read-only" in send_result
+    assert "read-only" in contact_result
+    script.assert_not_called()
+
+
+def test_read_only_mode_removes_write_tools_and_restores_them():
+    configure_read_only(True)
+    try:
+        names = {tool.name for tool in asyncio.run(mcp.list_tools())}
+        assert "tool_send_message" not in names
+        assert "tool_schedule_message" not in names
+        assert "tool_create_contact" not in names
+        assert "tool_get_recent_messages" in names
+        assert "tool_list_scheduled_messages" not in names
+    finally:
+        configure_read_only(False)
+
+    restored = {tool.name for tool in asyncio.run(mcp.list_tools())}
+    assert "tool_send_message" in restored
+    assert "tool_schedule_message" in restored
+    assert "tool_create_contact" in restored
+
+
+def test_run_server_read_only_flag_removes_write_tools():
+    from mac_messages_mcp.server import run_server
+
+    seen: set[str] = set()
+
+    def fake_run():
+        seen.update(tool.name for tool in asyncio.run(mcp.list_tools()))
+
+    try:
+        with patch("mac_messages_mcp.server.mcp.run", side_effect=fake_run):
+            run_server(["--read-only"])
+    finally:
+        configure_read_only(False)
+
+    assert "tool_send_message" not in seen
+    assert "tool_schedule_message" not in seen
+    assert "tool_create_contact" not in seen
+    assert "tool_get_recent_messages" in seen
 
 
 def test_staging_failure_never_sends(tmp_path):

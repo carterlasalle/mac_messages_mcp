@@ -14,6 +14,7 @@ is not the security control.
 from __future__ import annotations
 
 import functools
+import inspect
 import re
 import unicodedata
 from collections.abc import Callable
@@ -197,6 +198,13 @@ def present_untrusted_output(value: Any) -> Any:
 
 def bound_untrusted_output(fn: _F) -> _F:
     """Decorate a function so its result passes through ``present_untrusted_output``."""
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            return present_untrusted_output(await fn(*args, **kwargs))
+
+        return async_wrapper  # type: ignore[return-value]
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:

@@ -1,8 +1,11 @@
 # Copyright (c) 2023 Carter Lasalle
 """Mac Messages MCP - Entry point fixed for proper MCP protocol implementation."""
 
+import argparse
 import logging
+import os
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated
 
@@ -11,8 +14,10 @@ from pydantic import BaseModel, Field
 
 from mac_messages_mcp.content import search_attachment_contents
 from mac_messages_mcp.messages import (
+    READ_ONLY_ENV,
     _check_imessage_availability,
     _format_phone_for_messages,
+    _prepare_attachment_paths,
     check_addressbook_access,
     check_messages_db_access,
     create_contact,
@@ -21,6 +26,7 @@ from mac_messages_mcp.messages import (
     get_attachment,
     get_cached_contacts,
     get_recent_messages,
+    is_read_only,
     list_conversations,
     query_messages_db,
     search_attachments,
@@ -64,7 +70,12 @@ class _SendConfirmation(BaseModel):
 
 
 def _dispatch_scheduled_message(job: ScheduledMessage) -> str:
-    """Send one due scheduled message through the ordinary send path."""
+    """Send one due scheduled message through the ordinary send path.
+
+    ``send_message`` re-validates the attachment allowlist, deny list, file
+    type, and read-only mode at dispatch time, so a job approved earlier cannot
+    send a file that was since replaced or symlinked elsewhere.
+    """
     return send_message(
         job.recipient,
         job.message,
@@ -76,6 +87,32 @@ def _dispatch_scheduled_message(job: ScheduledMessage) -> str:
 # In-memory only: the scheduler's thread starts on the first schedule call so
 # importing this module (tests, tooling) never spawns a worker.
 scheduler = MessageScheduler(_dispatch_scheduled_message)
+
+WRITE_TOOL_NAMES = (
+    "tool_send_message",
+    "tool_schedule_message",
+    "tool_list_scheduled_messages",
+    "tool_cancel_scheduled_message",
+    "tool_create_contact",
+)
+_read_only_tools_removed = False
+
+
+def configure_read_only(enabled: bool = True) -> None:
+    """Enable or disable read-only mode and sync the registered MCP tools."""
+    global _read_only_tools_removed
+    if enabled:
+        os.environ[READ_ONLY_ENV] = "1"
+    else:
+        os.environ.pop(READ_ONLY_ENV, None)
+    if enabled and not _read_only_tools_removed:
+        for name in WRITE_TOOL_NAMES:
+            mcp.remove_tool(name)
+        _read_only_tools_removed = True
+    elif not enabled and _read_only_tools_removed:
+        for name in WRITE_TOOL_NAMES:
+            mcp.add_tool(getattr(sys.modules[__name__], name))
+        _read_only_tools_removed = False
 
 
 @mcp.tool()
@@ -245,12 +282,12 @@ async def tool_send_message(
         bool,
         Field(
             description=(
-                "When true, ask the human to approve this send through MCP "
-                "elicitation before anything is sent. Requires a client that "
-                "supports elicitation; without one nothing is sent."
+                "Every send requires human approval through MCP elicitation. "
+                "Kept for compatibility; false is refused so an agent cannot "
+                "bypass confirmation."
             ),
         ),
-    ] = False,
+    ] = True,
     ctx: Context = None,
 ) -> str:
     """Send one outgoing message through the macOS Messages app.
@@ -261,56 +298,67 @@ async def tool_send_message(
     attachments always go over iMessage. Requires Automation permission for
     Messages, and the signed-in Mac must be able to send to the recipient.
 
-    With confirm=true the server asks the human to approve through MCP
-    elicitation and sends nothing unless they accept; a client that does not
-    implement elicitation is refused rather than silently approved. With the
-    default confirm=false no human confirmation happens, and a boolean tool
-    argument authored by an agent is not approval, so the MCP client must gate
-    this privileged side-effect before calling the tool. Returns a plain-text
+    The server always asks the human to approve through MCP elicitation and
+    sends nothing unless they accept; a client that does not implement
+    elicitation is refused rather than silently approved. confirm=false is
+    refused so prompt-injected agents cannot opt out. Attachments are disabled
+    unless MAC_MESSAGES_ATTACHMENT_DIRS allows their directory, and hidden
+    paths, ~/.ssh, and ~/Library are always denied. Returns a plain-text
     success or error message; it does not delete or modify existing
     conversations. Use tool_find_contact first when a name is ambiguous, and
     tool_check_imessage_availability when delivery capability is uncertain.
     """
+    if is_read_only():
+        return "Error: server is read-only; sending messages is disabled."
+    if not confirm:
+        return (
+            "Error: unconfirmed sends are disabled; every send requires human "
+            "approval through MCP elicitation. Nothing was sent."
+        )
+    resolved_attachments, attachment_error = _prepare_attachment_paths(
+        attachment_paths,
+    )
+    if attachment_error is not None:
+        return attachment_error
     logger.info(
         "Sending message to: %s, group_chat: %s, attachments=%s, confirm=%s",
         recipient,
         group_chat,
-        len(attachment_paths or []),
+        len(resolved_attachments),
         confirm,
     )
 
-    if confirm:
-        if ctx is None:
-            return (
-                "Error: confirmation was requested but no MCP request context is "
-                "available to ask the user. Nothing was sent."
-            )
-        try:
-            approval = await ctx.elicit(
-                message=(
-                    f"{'Group' if group_chat else 'Direct'} send to {recipient}:\n\n"
-                    f"{message}\n\nAttachments (local to the Mac):\n"
-                    + ("\n".join(attachment_paths) if attachment_paths else "None")
-                ),
-                schema=_SendConfirmation,
-            )
-        except Exception as e:
-            logger.exception("Error eliciting send confirmation")
-            return (
-                "Error: this MCP client could not ask the user to confirm "
-                f"({e!s}); nothing was sent."
-            )
-        action = getattr(approval, "action", None)
-        data = getattr(approval, "data", None)
-        if action != "accept" or getattr(data, "approve", None) is not True:
-            return f"Send cancelled: the user did not approve it ({action})."
+    if ctx is None:
+        return (
+            "Error: confirmation is required but no MCP request context is "
+            "available to ask the user. Nothing was sent."
+        )
+    try:
+        approval = await ctx.elicit(
+            message=(
+                f"{'Group' if group_chat else 'Direct'} send to {recipient}:\n\n"
+                f"{message}\n\nAttachments (local to the Mac):\n"
+                + ("\n".join(resolved_attachments) if resolved_attachments else "None")
+            ),
+            schema=_SendConfirmation,
+        )
+    except Exception as e:
+        logger.exception("Error eliciting send confirmation")
+        return (
+            "Error: this MCP client could not ask the user to confirm "
+            f"({e!s}); nothing was sent."
+        )
+    action = getattr(approval, "action", None)
+    data = getattr(approval, "data", None)
+    if action != "accept" or getattr(data, "approve", None) is not True:
+        return f"Send cancelled: the user did not approve it ({action})."
 
     try:
         result = send_message(
             recipient=recipient,
             message=message,
             group_chat=group_chat,
-            attachment_paths=attachment_paths,
+            attachment_paths=resolved_attachments or None,
         )
     except Exception as e:
         logger.exception("Error in send_message")
@@ -932,7 +980,7 @@ def tool_create_contact(
 
 @mcp.tool()
 @bound_untrusted_output
-def tool_schedule_message(
+async def tool_schedule_message(
     recipient: Annotated[
         str,
         Field(description="Recipient exactly as in tool_send_message."),
@@ -962,16 +1010,35 @@ def tool_schedule_message(
         list[str] | None,
         Field(description="As in tool_send_message."),
     ] = None,
+    confirm: Annotated[
+        bool,
+        Field(
+            description=(
+                "Every scheduled send requires human approval through MCP "
+                "elicitation. Kept for compatibility; false is refused."
+            ),
+        ),
+    ] = True,
+    ctx: Context = None,
 ) -> str:
     """Schedule one message to be sent later by this server process.
 
     The queue is in memory: it survives only while this MCP server process runs.
     If the client disconnects or the server restarts before send_at, the message
-    is never sent and is not restored. Scheduled sends use the same Messages
-    automation as tool_send_message and perform no human confirmation, so the
-    client must gate this tool. Use tool_list_scheduled_messages to inspect the
-    queue and tool_cancel_scheduled_message to drop a job.
+    is never sent and is not restored. Scheduling asks the human to approve the
+    recipient, text, time, and attachments through MCP elicitation and creates
+    nothing unless they accept; a client without elicitation support is
+    refused. At dispatch time the server re-validates read-only mode and the
+    attachment policy. Use tool_list_scheduled_messages to inspect the queue and
+    tool_cancel_scheduled_message to drop a job.
     """
+    if is_read_only():
+        return "Error: server is read-only; scheduling messages is disabled."
+    if not confirm:
+        return (
+            "Error: unconfirmed scheduled sends are disabled; scheduling requires "
+            "human approval through MCP elicitation. Nothing was scheduled."
+        )
     normalized = send_at.strip()
     if normalized[-1:] in {"Z", "z"}:
         normalized = normalized[:-1] + "+00:00"
@@ -981,18 +1048,50 @@ def tool_schedule_message(
         return f"Error: send_at must be an ISO 8601 timestamp, got '{send_at}'."
     if when.tzinfo is None:
         when = when.astimezone()
+    resolved_attachments, attachment_error = _prepare_attachment_paths(
+        attachment_paths,
+    )
+    if attachment_error is not None:
+        return attachment_error
+    if not message.strip() and not resolved_attachments:
+        return "Error scheduling message: message or at least one attachment path is required"
+    if ctx is None:
+        return (
+            "Error: confirmation is required but no MCP request context is "
+            "available to ask the user. Nothing was scheduled."
+        )
+    deliver_at = datetime.fromtimestamp(when.timestamp()).astimezone()
+    try:
+        approval = await ctx.elicit(
+            message=(
+                f"Schedule {'group' if group_chat else 'direct'} send to "
+                f"{recipient} at {deliver_at.strftime('%Y-%m-%d %H:%M:%S %Z')}:\n\n"
+                f"{message}\n\nAttachments (local to the Mac):\n"
+                + ("\n".join(resolved_attachments) if resolved_attachments else "None")
+            ),
+            schema=_SendConfirmation,
+        )
+    except Exception as e:
+        logger.exception("Error eliciting schedule confirmation")
+        return (
+            "Error: this MCP client could not ask the user to confirm "
+            f"({e!s}); nothing was scheduled."
+        )
+    action = getattr(approval, "action", None)
+    data = getattr(approval, "data", None)
+    if action != "accept" or getattr(data, "approve", None) is not True:
+        return f"Scheduling cancelled: the user did not approve it ({action})."
     try:
         job = scheduler.schedule(
             recipient=recipient,
             message=message,
             send_at=when.timestamp(),
             group_chat=group_chat,
-            attachment_paths=attachment_paths or (),
+            attachment_paths=resolved_attachments,
         )
     except ValueError as e:
         return f"Error scheduling message: {e!s}"
     scheduler.start()
-    deliver_at = datetime.fromtimestamp(job.send_at).astimezone()
     return (
         f"Scheduled {job.id} for {deliver_at.strftime('%Y-%m-%d %H:%M:%S %Z')} "
         f"to {recipient}. Delivery requires this server process to stay running."
@@ -1098,8 +1197,27 @@ def get_contact_messages_resource(contact: str, hours: int = 24) -> str:
     return get_recent_messages(hours=hours, contact=contact)
 
 
-def run_server() -> None:
+if is_read_only():
+    configure_read_only(True)
+
+
+def run_server(argv: Sequence[str] | None = None) -> None:
     """Run the MCP server with proper error handling."""
+    parser = argparse.ArgumentParser(
+        prog="mac-messages-mcp",
+        description=(
+            "Local MCP server for macOS Messages. Read-only mode removes all "
+            "send, schedule, and contact-creation tools."
+        ),
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Do not expose send, schedule, or contact-creation tools.",
+    )
+    args = parser.parse_args(argv)
+    if args.read_only or is_read_only():
+        configure_read_only(True)
     try:
         logger.info("Starting Mac Messages MCP server...")
         mcp.run()

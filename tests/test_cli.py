@@ -101,6 +101,13 @@ def test_send_failure_returns_nonzero(capsys):
     assert "Error sending message" in capsys.readouterr().out
 
 
+def test_send_refuses_in_read_only_mode(monkeypatch, capsys):
+    monkeypatch.setenv("MAC_MESSAGES_READ_ONLY", "1")
+    assert cli.main(["send", "+15551234567", "hello", "--yes"]) == 1
+
+    assert "read-only" in capsys.readouterr().out
+
+
 def test_contact_lists_numbered_matches(capsys):
     matches = [
         {"name": "Example Contact", "phone": "+15550000001", "score": 0.91},
