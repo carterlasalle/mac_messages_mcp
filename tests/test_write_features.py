@@ -13,7 +13,12 @@ from unittest.mock import patch
 
 import pytest
 
-from mac_messages_mcp.messages import create_contact, send_message
+from mac_messages_mcp.messages import (
+    _send_message_direct,
+    _send_message_to_recipient,
+    create_contact,
+    send_message,
+)
 from mac_messages_mcp.server import (
     _dispatch_scheduled_message,
     configure_read_only,
@@ -132,6 +137,87 @@ def test_empty_message_without_attachments_is_rejected():
     result = send_message("+15551234567", "   ")
 
     assert "provide message text or at least one attachment" in result
+
+
+# ---------------------------------------------------------------------------
+# SMS/RCS fallback after asynchronous iMessage failure
+# ---------------------------------------------------------------------------
+
+_IMESSAGE_ERROR_22 = (
+    "Error: message to +15551234567 failed to send "
+    "(Messages error code 22, service iMessage). "
+    "The recipient may not be reachable via iMessage."
+)
+
+
+@patch("mac_messages_mcp.messages._send_message_sms")
+@patch(
+    "mac_messages_mcp.messages._send_via_temp_file",
+    return_value=_IMESSAGE_ERROR_22,
+)
+def test_async_imessage_failure_falls_back_to_sms(_temp, mock_sms):
+    mock_sms.return_value = "Message delivered successfully via SMS to +15551234567"
+
+    result = _send_message_to_recipient("+15551234567", "hi")
+
+    assert result == "Message delivered successfully via SMS to +15551234567"
+    mock_sms.assert_called_once_with("+15551234567", "hi", None)
+
+
+@patch("mac_messages_mcp.messages._send_message_sms")
+@patch(
+    "mac_messages_mcp.messages._send_via_temp_file",
+    return_value=(
+        "Error: message to bob@example.com failed to send "
+        "(Messages error code 22, service iMessage)."
+    ),
+)
+def test_async_imessage_failure_does_not_sms_an_email(_temp, mock_sms):
+    result = _send_message_to_recipient("bob@example.com", "hi")
+
+    assert result.startswith("Error:")
+    mock_sms.assert_not_called()
+
+
+@patch("mac_messages_mcp.messages._send_message_sms")
+@patch(
+    "mac_messages_mcp.messages._send_via_temp_file",
+    return_value="Message delivered successfully via iMessage to +15551234567",
+)
+def test_successful_imessage_send_does_not_use_sms(_temp, mock_sms):
+    result = _send_message_to_recipient("+15551234567", "hi")
+
+    assert "iMessage" in result
+    mock_sms.assert_not_called()
+
+
+@patch(
+    "mac_messages_mcp.messages._send_message_sms",
+    return_value=(
+        "Error: message to +15551234567 failed to send "
+        "(Messages error code 22, service SMS)."
+    ),
+)
+@patch("mac_messages_mcp.messages._send_via_temp_file", return_value="Error: original")
+def test_failed_sms_fallback_keeps_the_imessage_error(_temp, _sms):
+    result = _send_message_to_recipient("+15551234567", "hi")
+
+    assert result == "Error: original"
+
+
+@patch("mac_messages_mcp.messages._send_message_sms")
+@patch("mac_messages_mcp.messages._report_send_outcome")
+@patch("mac_messages_mcp.messages.run_applescript", return_value="success:iMessage")
+def test_direct_send_async_failure_falls_back_to_sms(
+    mock_script, mock_report, mock_sms
+):
+    mock_report.return_value = _IMESSAGE_ERROR_22
+    mock_sms.return_value = "Message delivered successfully via SMS to +15551234567"
+
+    result = _send_message_direct("+15551234567", "hi")
+
+    assert result == "Message delivered successfully via SMS to +15551234567"
+    mock_sms.assert_called_once_with("+15551234567", "hi", None)
 
 
 # ---------------------------------------------------------------------------
