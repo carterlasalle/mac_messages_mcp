@@ -1,6 +1,7 @@
 """
 Core functionality for interacting with macOS Messages app
 """
+import collections
 import difflib
 import glob
 import json
@@ -9,11 +10,66 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from thefuzz import fuzz
+
+
+class _RateLimiter:
+    """Thread-safe rolling-window rate limiter for outgoing sends.
+
+    Tracks send timestamps in a deque and enforces two independent windows:
+    per-minute and per-day.  A limit of 0 disables that window entirely.
+    """
+
+    def __init__(self, per_minute: int, per_day: int) -> None:
+        self._per_minute = per_minute
+        self._per_day = per_day
+        self._lock = threading.Lock()
+        self._timestamps: collections.deque = collections.deque()
+
+    def check_and_record(self) -> Optional[str]:
+        """Check limits and, if within quota, record the send.
+
+        Returns None on success, or an error string when over the limit.
+        The send timestamp is NOT recorded when over the limit.
+        """
+        now = time.time()
+        with self._lock:
+            # Drop entries older than 24 hours to keep the deque bounded
+            cutoff_day = now - 86400
+            while self._timestamps and self._timestamps[0] < cutoff_day:
+                self._timestamps.popleft()
+
+            if self._per_day > 0 and len(self._timestamps) >= self._per_day:
+                return (
+                    f"Error: rate limit exceeded: {self._per_day} sends per day. Nothing was sent."
+                )
+
+            if self._per_minute > 0:
+                cutoff_min = now - 60
+                count_minute = sum(1 for t in self._timestamps if t >= cutoff_min)
+                if count_minute >= self._per_minute:
+                    return (
+                        f"Error: rate limit exceeded: {self._per_minute} sends per minute. Nothing was sent."
+                    )
+
+            self._timestamps.append(now)
+            return None
+
+
+def _build_rate_limiter() -> _RateLimiter:
+    """Read env vars and return a configured _RateLimiter instance."""
+    per_minute = int(os.environ.get("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", "10"))
+    per_day = int(os.environ.get("MAC_MESSAGES_RATE_LIMIT_PER_DAY", "100"))
+    return _RateLimiter(per_minute, per_day)
+
+
+# Module-level limiter shared across stdio, HTTP, and scheduled sends
+_send_rate_limiter: _RateLimiter = _build_rate_limiter()
 
 
 def run_applescript(script: str) -> str:
@@ -609,6 +665,10 @@ def _send_message_to_recipient(recipient: str, message: str, contact_name: str =
     Returns:
         Success or error message
     """
+    limit_error = _send_rate_limiter.check_and_record()
+    if limit_error:
+        return limit_error
+
     file_path = None
     try:
         # Create a unique temporary file with the message content

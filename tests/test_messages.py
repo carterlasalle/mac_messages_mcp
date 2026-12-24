@@ -4,11 +4,107 @@ Tests for the messages module
 import unittest
 from unittest.mock import patch, MagicMock
 
-from mac_messages_mcp.messages import run_applescript, get_messages_db_path, query_messages_db
+from mac_messages_mcp.messages import run_applescript, get_messages_db_path, query_messages_db, _RateLimiter
+
+
+class TestRateLimiter(unittest.TestCase):
+    """Tests for the _RateLimiter class"""
+
+    def test_allows_sends_within_per_minute_limit(self):
+        """Sends under the per-minute cap succeed."""
+        limiter = _RateLimiter(per_minute=3, per_day=100)
+        for _ in range(3):
+            self.assertIsNone(limiter.check_and_record())
+
+    def test_blocks_send_over_per_minute_limit(self):
+        """The 4th send within a minute is refused when cap is 3."""
+        limiter = _RateLimiter(per_minute=3, per_day=100)
+        for _ in range(3):
+            limiter.check_and_record()
+        result = limiter.check_and_record()
+        self.assertIsNotNone(result)
+        self.assertIn("per minute", result)
+        self.assertIn("Nothing was sent", result)
+
+    def test_blocks_send_over_per_day_limit(self):
+        """Sends beyond the daily cap are refused."""
+        limiter = _RateLimiter(per_minute=0, per_day=5)
+        for _ in range(5):
+            limiter.check_and_record()
+        result = limiter.check_and_record()
+        self.assertIsNotNone(result)
+        self.assertIn("per day", result)
+        self.assertIn("Nothing was sent", result)
+
+    def test_per_minute_zero_disables_minute_window(self):
+        """Setting per_minute=0 disables the per-minute limit."""
+        limiter = _RateLimiter(per_minute=0, per_day=1000)
+        # Drive 50 rapid sends; none should be refused by the minute window
+        for i in range(50):
+            self.assertIsNone(limiter.check_and_record(), msg=f"send {i} unexpectedly refused")
+
+    def test_per_day_zero_disables_day_window(self):
+        """Setting per_day=0 disables the per-day limit."""
+        limiter = _RateLimiter(per_minute=0, per_day=0)
+        for i in range(200):
+            self.assertIsNone(limiter.check_and_record(), msg=f"send {i} unexpectedly refused")
+
+    def test_refused_send_does_not_consume_quota(self):
+        """A refused call must not count against the quota."""
+        limiter = _RateLimiter(per_minute=2, per_day=100)
+        limiter.check_and_record()
+        limiter.check_and_record()
+        # This call is refused
+        refused = limiter.check_and_record()
+        self.assertIsNotNone(refused)
+        # Simulate a minute passing so the window clears
+        import time
+        with limiter._lock:
+            limiter._timestamps.clear()
+        # Now 2 fresh sends should succeed again
+        self.assertIsNone(limiter.check_and_record())
+        self.assertIsNone(limiter.check_and_record())
+
+    def test_per_minute_window_expires(self):
+        """Sends older than 60 seconds no longer count against the per-minute cap."""
+        import time
+        limiter = _RateLimiter(per_minute=2, per_day=100)
+        # Manually insert old timestamps (65 seconds ago)
+        old_ts = time.time() - 65
+        with limiter._lock:
+            limiter._timestamps.append(old_ts)
+            limiter._timestamps.append(old_ts)
+        # Both old sends should have expired: two fresh sends must succeed
+        self.assertIsNone(limiter.check_and_record())
+        self.assertIsNone(limiter.check_and_record())
+
+    @patch.dict('os.environ', {
+        'MAC_MESSAGES_RATE_LIMIT_PER_MINUTE': '5',
+        'MAC_MESSAGES_RATE_LIMIT_PER_DAY': '50',
+    })
+    def test_build_rate_limiter_reads_env_vars(self):
+        """_build_rate_limiter uses env vars for defaults."""
+        from mac_messages_mcp.messages import _build_rate_limiter
+        limiter = _build_rate_limiter()
+        self.assertEqual(limiter._per_minute, 5)
+        self.assertEqual(limiter._per_day, 50)
+
+    @patch('mac_messages_mcp.messages._send_rate_limiter')
+    @patch('subprocess.Popen')
+    def test_send_message_to_recipient_refuses_when_over_limit(self, mock_popen, mock_limiter):
+        """_send_message_to_recipient returns the limiter error without calling AppleScript."""
+        mock_limiter.check_and_record.return_value = (
+            "Error: rate limit exceeded: 10 sends per minute. Nothing was sent."
+        )
+        from mac_messages_mcp.messages import _send_message_to_recipient
+        result = _send_message_to_recipient("+15551234567", "hi")
+        self.assertIn("rate limit exceeded", result)
+        mock_popen.assert_not_called()
+
 
 class TestMessages(unittest.TestCase):
     """Tests for the messages module"""
-    
+
     @patch('subprocess.Popen')
     def test_run_applescript_success(self, mock_popen):
         """Test running AppleScript successfully"""
