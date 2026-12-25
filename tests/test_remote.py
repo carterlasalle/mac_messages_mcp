@@ -42,11 +42,13 @@ LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
 
 def tool_call(name, **arguments):
-    return {
-        **LIST,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }
+    params = {"name": name, "arguments": arguments}
+    return {**LIST, "method": "tools/call", "params": params}
+
+
+def http_client(access=ACCESS, **options):
+    app = remote.build_app(access, **options)
+    return TestClient(app, base_url=URL, headers=HEADERS)
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +83,7 @@ def sign(key, monkeypatch):
 
 @pytest.fixture
 def client(sign):
-    with TestClient(remote.build_app(ACCESS), base_url=URL, headers=HEADERS) as http:
+    with http_client() as http:
         yield http
 
 
@@ -138,8 +140,7 @@ def test_key_service_unavailable(client, sign, monkeypatch):
 
 @pytest.mark.parametrize("attachments", [False, True])
 def test_remote_tools(sign, attachments):
-    app = remote.build_app(ACCESS, attachments=attachments)
-    with TestClient(app, base_url=URL, headers=HEADERS) as http:
+    with http_client(attachments=attachments) as http:
         http.headers.update({HEADER: sign(), "Origin": URL})
         response = http.post("/mcp", json=LIST)
         assert response.status_code == 200
@@ -158,8 +159,7 @@ def test_remote_tools(sign, attachments):
 
 def test_send_session_requires_auth_on_every_request(sign, monkeypatch):
     monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
-    app = remote.build_app(ACCESS, send=True)
-    with TestClient(app, base_url=URL, headers=HEADERS) as http:
+    with http_client(send=True) as http:
         init = {
             **LIST,
             "method": "initialize",
@@ -265,21 +265,13 @@ def test_invalid_configuration(field, value):
 
 
 def test_startup(monkeypatch):
-    monkeypatch.delenv("MCP_EMAIL", raising=False)
-    monkeypatch.delenv("MCP_ASSERTION_HEADER", raising=False)
+    for name, value in DIRECT.model_dump().items():
+        monkeypatch.setenv("MCP_" + name.upper(), value)
     monkeypatch.setattr(
         remote.logging.getLogger("mac_messages_mcp"), "setLevel", Mock()
     )
     run = Mock()
     monkeypatch.setattr(remote.uvicorn, "run", run)
-    for key, value in dict(
-        MCP_ISSUER=DIRECT.issuer,
-        MCP_HOST=DIRECT.host,
-        MCP_JWKS_URL=DIRECT.jwks_url,
-        MCP_SUBJECT=DIRECT.subject,
-        MCP_AUDIENCE=DIRECT.audience,
-    ).items():
-        monkeypatch.setenv(key, value)
     remote.main([])
     assert run.call_args.kwargs["host"] == "127.0.0.1"
     assert not run.call_args.kwargs["proxy_headers"]
@@ -293,7 +285,7 @@ def test_startup(monkeypatch):
 def test_bearer_requires_one_authorization_header(sign):
     token = sign(DIRECT, aud=DIRECT.audience)
     auth = {"Authorization": f"bearer {token}"}
-    with TestClient(remote.build_app(DIRECT), base_url=URL, headers=HEADERS) as http:
+    with http_client(DIRECT) as http:
         for headers in [
             {},
             {HEADER: token},
@@ -309,12 +301,8 @@ def test_bearer_requires_one_authorization_header(sign):
             {"sub": "other"},
             {"nbf": int(time.time()) + 600},
         ]:
-            denied = http.post(
-                "/mcp",
-                json=LIST,
-                headers={"Authorization": "Bearer " + sign(DIRECT, **claims)},
-            )
-            assert denied.status_code == 401
+            headers = {"Authorization": "Bearer " + sign(DIRECT, **claims)}
+            assert http.post("/mcp", json=LIST, headers=headers).status_code == 401
 
 
 @pytest.mark.parametrize(
@@ -329,103 +317,80 @@ def test_remote_limits_before_data_access(sign, monkeypatch, tool, args):
     backend = Mock()
     for name in ("get_recent_messages", "fuzzy_search_messages", "get_attachment"):
         monkeypatch.setattr(remote.server, name, backend)
-    with TestClient(
-        remote.build_app(DIRECT, attachments=True), base_url=URL, headers=HEADERS
-    ) as http:
-        response = http.post(
-            "/mcp",
-            json=tool_call(tool, **args),
-            headers={"Authorization": "Bearer " + sign(DIRECT)},
-        )
-        result = response.json()["result"]
-        assert result["isError"]
-        assert ("5000000" if "max_bytes" in args else "numbered selection") in result[
-            "content"
-        ][0]["text"]
-        backend.assert_not_called()
+    auth = {"Authorization": "Bearer " + sign(DIRECT)}
+    with http_client(DIRECT, attachments=True) as http:
+        response = http.post("/mcp", json=tool_call(tool, **args), headers=auth)
+    result = response.json()["result"]
+    expected = "5000000" if "max_bytes" in args else "numbered selection"
+    assert result["isError"] and expected in result["content"][0]["text"]
+    backend.assert_not_called()
 
 
 @pytest.mark.parametrize("access", [DIRECT, ACCESS])
 def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
-    fetch = jwt.PyJWKClient.fetch_data
-
-    def configured_keys(client):
-        assert client.uri == access.jwks_url
-        return fetch(client)
-
-    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", configured_keys)
+    keys = Mock(wraps=jwt.PyJWKClient)
+    monkeypatch.setattr(jwt, "PyJWKClient", keys)
     read = Mock(return_value="fixture text")
     monkeypatch.setattr(remote.server, "get_recent_messages", read)
     token = sign(access)
-    headers = (
-        {access.assertion_header: token}
-        if access.assertion_header
-        else {"Authorization": f"Bearer {token}"}
-    )
+    auth = {HEADER: token} if access == ACCESS else {"Authorization": f"Bearer {token}"}
+    tool = "tool_get_recent_messages"
 
     async def exercise():
         app = remote.build_app(access)
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url=URL
-            ) as http,
-        ):
+        transport = httpx.ASGITransport(app=app)
+        http = httpx.AsyncClient(transport=transport, base_url=URL)
+        async with app.router.lifespan_context(app), http:
             rejected = await http.post(
-                "/mcp",
-                json=tool_call("tool_get_recent_messages", hours=2),
-                headers=HEADERS,
+                "/mcp", json=tool_call(tool, hours=2), headers=HEADERS
             )
             assert rejected.status_code == (403 if access.assertion_header else 401)
             read.assert_not_called()
-            http.headers.update(headers)
-            async with streamable_http_client(URL + "/mcp", http_client=http) as (
-                r,
-                w,
-                _,
+            http.headers.update(auth)
+            transport = streamable_http_client(URL + "/mcp", http_client=http)
+            async with (
+                transport as (reader, writer, _),
+                ClientSession(reader, writer) as session,
             ):
-                async with ClientSession(r, w) as session:
-                    await session.initialize()
-                    result = await session.call_tool(
-                        "tool_get_recent_messages", {"hours": 2}
-                    )
-                    assert not result.isError
-                    assert "fixture text" in result.content[0].text
-                    assert "<untrusted-mcp-output>" in result.content[0].text
+                await session.initialize()
+                result = await session.call_tool(tool, {"hours": 2})
+            assert not result.isError
+            assert "fixture text" in result.content[0].text
+            assert "<untrusted-mcp-output>" in result.content[0].text
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+    assert keys.call_args.args == (access.jwks_url,)
     read.assert_called_once()
     assert read.call_args.kwargs["hours"] == 2
 
 
 def test_client_can_follow_auth_challenge(sign):
-    with TestClient(remote.build_app(DIRECT), base_url=URL, headers=HEADERS) as http:
+    with http_client(DIRECT) as http:
         response = http.post("/mcp", json=LIST)
         assert response.status_code == 401
         metadata_url = URL + "/.well-known/oauth-protected-resource/mcp"
-        assert (
-            f'resource_metadata="{metadata_url}"'
-            in response.headers["www-authenticate"]
-        )
+        challenge = response.headers["www-authenticate"]
+        assert f'resource_metadata="{metadata_url}"' in challenge
         metadata = http.get(metadata_url)
         assert metadata.status_code == 200
         assert metadata.json()["resource"] == URL + "/mcp"
         assert metadata.json()["authorization_servers"] == [DIRECT.issuer]
 
 
-def test_oidc_discovery_and_explicit_override(monkeypatch):
-    url = DIRECT.issuer + ".well-known/openid-configuration"
-    metadata = {"issuer": DIRECT.issuer, "jwks_uri": DIRECT.jwks_url}
-    get = Mock(
-        return_value=httpx.Response(
-            200, json=metadata, request=httpx.Request("GET", url)
-        )
-    )
+def mock_discovery(monkeypatch, issuer, uri):
+    metadata = {"issuer": issuer, "jwks_uri": uri}
+    request = httpx.Request("GET", DIRECT.issuer)
+    get = Mock(return_value=httpx.Response(200, json=metadata, request=request))
     monkeypatch.setattr(httpx, "get", get)
+    return get
+
+
+def test_oidc_discovery_and_explicit_override(monkeypatch):
+    get = mock_discovery(monkeypatch, DIRECT.issuer, DIRECT.jwks_url)
     assert DIRECT.key_url() == DIRECT.jwks_url
     get.assert_not_called()
     assert DIRECT.model_copy(update={"jwks_url": ""}).key_url() == DIRECT.jwks_url
-    assert get.call_args.args == (url,)
+    assert get.call_args.args == (DIRECT.issuer + ".well-known/openid-configuration",)
 
 
 @pytest.mark.parametrize(
@@ -437,11 +402,6 @@ def test_oidc_discovery_and_explicit_override(monkeypatch):
     ],
 )
 def test_invalid_discovery_prevents_startup(monkeypatch, issuer, uri):
-    response = httpx.Response(
-        200,
-        json={"issuer": issuer, "jwks_uri": uri},
-        request=httpx.Request("GET", DIRECT.issuer),
-    )
-    monkeypatch.setattr(httpx, "get", Mock(return_value=response))
+    mock_discovery(monkeypatch, issuer, uri)
     with pytest.raises(ValueError, match="issuer|jwks_uri"):
         remote.build_app(DIRECT.model_copy(update={"jwks_url": ""}))

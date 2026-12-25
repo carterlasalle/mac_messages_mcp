@@ -135,15 +135,11 @@ async def protect(
     if headers.getlist("host") != [access.host]:
         return denied
     path = request.scope["path"]
-    if (
-        not access.assertion_header
-        and path == "/.well-known/oauth-protected-resource/mcp"
-    ):
+    metadata = "/.well-known/oauth-protected-resource/mcp"
+    if not access.assertion_header and path == metadata:
         return await call_next(request)
-    if path != "/mcp" or headers.getlist("origin") not in (
-        [],
-        [f"https://{access.host}"],
-    ):
+    origins = headers.getlist("origin")
+    if path != "/mcp" or origins not in ([], [f"https://{access.host}"]):
         return denied
 
     if request.method == "OPTIONS" and "access-control-request-method" in headers:
@@ -171,9 +167,7 @@ def remote_read(tool: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(tool)
     async def checked(**kwargs: Any) -> Any:
         if str(kwargs.get("contact")).strip().lower().startswith("contact:"):
-            raise ValueError(
-                "Specify a contact directly instead of a numbered selection"
-            )
+            raise ValueError("Use a direct contact instead of a numbered selection")
         return await run_in_threadpool(tool, **kwargs)
 
     return checked
@@ -193,9 +187,8 @@ def send_once(key: UUID, **kwargs: Any) -> str:
     # Commit before dispatch. A crash must not permit a second send.
     with closing(sqlite3.connect(folder / "sends.db")) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY)")
-        if not db.execute(
-            "INSERT OR IGNORE INTO sends VALUES (?)", (key.hex,)
-        ).rowcount:
+        insert = db.execute("INSERT OR IGNORE INTO sends VALUES (?)", (key.hex,))
+        if not insert.rowcount:
             return "Already attempted. Check Messages for delivery."
     return server.send_message(**kwargs)
 
@@ -219,6 +212,7 @@ def build_app(
 ) -> Starlette:
     if send and server.is_read_only():
         raise ValueError("Cannot enable sending in read-only mode")
+    origin = f"https://{access.host}"
     # Elicitation needs a session and an SSE response stream.
     mcp = FastMCP(
         "MessageBridge",
@@ -231,14 +225,12 @@ def build_app(
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(access.issuer),
             resource_server_url=(
-                None
-                if access.assertion_header
-                else AnyHttpUrl(f"https://{access.host}/mcp")
+                None if access.assertion_header else AnyHttpUrl(origin + "/mcp")
             ),
             validate_token_resource=False,  # JWTVerifier checks the configured audience.
         ),
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[access.host], allowed_origins=[f"https://{access.host}"]
+            allowed_hosts=[access.host], allowed_origins=[origin]
         ),
     )
     for tool in (
@@ -265,7 +257,7 @@ def build_app(
     app = mcp.streamable_http_app()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[f"https://{access.host}"],
+        allow_origins=[origin],
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=[
             "Authorization",
