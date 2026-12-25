@@ -42,7 +42,14 @@ dependencies = [
 "Releases" = "https://github.com/carterlasalle/mac_messages_mcp/releases"
 
 [project.optional-dependencies]
+remote = [
+    "mcp>=1.30,<2",
+    "PyJWT[crypto]>=2.15,<3",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
 dev = [
+    "mac-messages-mcp[remote]",
     "pytest>=7.0.0",
     "black>=23.0.0",
     "isort>=5.10.0",

@@ -1,0 +1,355 @@
+"""Exercise the HTTP origin without external services or Messages data."""
+
+import asyncio
+import json
+import time
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from starlette.testclient import TestClient
+
+from mac_messages_mcp import remote
+
+ACCESS = remote.Access(
+    issuer="https://team.cloudflareaccess.com",
+    jwks_url="https://team.cloudflareaccess.com/cdn-cgi/access/certs",
+    audience="a" * 64,
+    email="owner@example.org",
+    host="messages.example.org",
+    assertion_header="Cf-Access-Jwt-Assertion",
+)
+DIRECT = remote.Access(
+    issuer="https://login.example.org/tenant/",
+    jwks_url="https://keys.example.org/signing.json",
+    audience="https://messages.example.org/mcp",
+    subject="user-123",
+    host=ACCESS.host,
+)
+URL = f"https://{ACCESS.host}"
+HEADER = "Cf-Access-Jwt-Assertion"
+HEADERS = {"Accept": "application/json, text/event-stream"}
+LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+@pytest.fixture(scope="module")
+def key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def sign(key, monkeypatch):
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    jwk.update(kid="test", use="sig")
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda self: {"keys": [jwk]})
+
+    def token(access=ACCESS, signing_key=key, **overrides):
+        claims = dict(
+            iss=access.issuer,
+            aud=[access.audience],
+            email=access.email or None,
+            sub=access.subject or None,
+            exp=int(time.time()) + 60,
+        )
+        claims.update(overrides)
+        return jwt.encode(
+            {k: v for k, v in claims.items() if v is not None},
+            signing_key,
+            algorithm="RS256",
+            headers={"kid": "test"},
+        )
+
+    return token
+
+
+@pytest.fixture
+def client(sign):
+    with TestClient(remote.build_app(ACCESS), base_url=URL, headers=HEADERS) as http:
+        yield http
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"email": "another@example.org"},
+        {"email": None},
+        {"exp": None},
+        {"exp": 1},
+        {"iss": "https://other.example.org"},
+        {"aud": ["b" * 64]},
+        {"email_verified": False},
+        {"iss": None},
+        {"aud": None},
+    ],
+)
+def test_wrong_claims(client, sign, claims):
+    response = client.post("/mcp", json=LIST, headers={HEADER: sign(**claims)})
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_require_one_assertion_and_public_host(client, sign):
+    token = sign()
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    wrong_key = sign(signing_key=other)
+    for headers in [
+        {},
+        {"Authorization": f"Bearer {token}"},
+        {HEADER: "invalid"},
+        {HEADER: wrong_key},
+        [(HEADER, token), (HEADER, token)],
+        {HEADER: token, "Host": "localhost"},
+        {HEADER: token, "Origin": "https://other.example.org"},
+    ]:
+        assert client.post("/mcp", json=LIST, headers=headers).status_code == 403
+    assert client.get("/mcp").status_code == 403
+    assert client.delete("/mcp").status_code == 403
+    assert client.post("/other", json=LIST, headers={HEADER: token}).status_code == 403
+
+
+def test_key_service_unavailable(client, sign, monkeypatch):
+    monkeypatch.setattr(
+        jwt.PyJWKClient,
+        "fetch_data",
+        Mock(side_effect=jwt.PyJWKClientConnectionError("offline")),
+    )
+    assert client.post("/mcp", json=LIST, headers={HEADER: sign()}).status_code == 503
+
+
+@pytest.mark.parametrize("attachments", [False, True])
+def test_remote_tools(sign, attachments):
+    app = remote.build_app(ACCESS, attachments=attachments)
+    with TestClient(app, base_url=URL, headers=HEADERS) as http:
+        http.headers.update({HEADER: sign(), "Origin": URL})
+        response = http.post("/mcp", json=LIST)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        names = {t["name"] for t in response.json()["result"]["tools"]}
+        expected = {
+            "tool_get_recent_messages",
+            "tool_fuzzy_search_messages",
+            "tool_get_chats",
+            "tool_list_conversations",
+        }
+        if attachments:
+            expected |= {"tool_search_attachments", "tool_get_attachment"}
+        assert names == expected
+
+
+def test_send_session_requires_auth_on_every_request(sign, monkeypatch):
+    monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
+    app = remote.build_app(ACCESS, send=True)
+    with TestClient(app, base_url=URL, headers=HEADERS) as http:
+        init = {
+            **LIST,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        }
+        response = http.post("/mcp", json=init, headers={HEADER: sign()})
+        session = {"Mcp-Session-Id": response.headers["mcp-session-id"]}
+        assert http.post("/mcp", json=LIST, headers=session).status_code == 403
+        session[HEADER] = sign()
+        http.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=session,
+        )
+        response = http.post("/mcp", json=LIST, headers=session)
+        assert response.status_code == 200
+        data = next(
+            line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+        )
+        tools = {t["name"]: t for t in json.loads(data)["result"]["tools"]}
+        assert "tool_schedule_message" not in tools
+        assert tools["tool_send_message"]["annotations"]["idempotentHint"] is False
+        assert set(tools["tool_send_message"]["inputSchema"]["properties"]) == {
+            "recipient",
+            "message",
+        }
+
+
+def test_read_only_blocks_send_mode(monkeypatch):
+    monkeypatch.setenv("MAC_MESSAGES_READ_ONLY", "1")
+    with pytest.raises(ValueError, match="read-only"):
+        remote.build_app(ACCESS, send=True)
+
+
+def test_text_send_forwards_approval_context(monkeypatch):
+    send = AsyncMock(return_value="simulated")
+    monkeypatch.setattr(remote.server, "tool_send_message", send)
+    ctx = Mock()
+    with pytest.raises(ValueError, match="E.164"):
+        asyncio.run(remote.send_text("contact:1", "test", ctx))
+    send.assert_not_awaited()
+    asyncio.run(remote.send_text("demo@example.org", "hello", ctx))
+    send.assert_awaited_once_with("demo@example.org", "hello", ctx=ctx)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("issuer", "http://login.example.org"),
+        ("jwks_url", "http://keys.example.org"),
+        ("host", "*"),
+        ("audience", ""),
+        ("subject", "also-set"),
+        ("assertion_header", "Authorization"),
+    ],
+)
+def test_invalid_configuration(field, value):
+    with pytest.raises(ValueError):
+        replace(ACCESS, **{field: value})
+
+
+def test_startup(monkeypatch):
+    monkeypatch.delenv("MCP_EMAIL", raising=False)
+    monkeypatch.delenv("MCP_ASSERTION_HEADER", raising=False)
+    monkeypatch.setattr(
+        remote.logging.getLogger("mac_messages_mcp"), "setLevel", Mock()
+    )
+    run = Mock()
+    monkeypatch.setattr(remote.uvicorn, "run", run)
+    for key, value in dict(
+        MCP_ISSUER=DIRECT.issuer,
+        MCP_HOST=DIRECT.host,
+        MCP_JWKS_URL=DIRECT.jwks_url,
+        MCP_SUBJECT=DIRECT.subject,
+        MCP_AUDIENCE=DIRECT.audience,
+    ).items():
+        monkeypatch.setenv(key, value)
+    remote.main([])
+    assert run.call_args.kwargs["host"] == "127.0.0.1"
+    assert not run.call_args.kwargs["proxy_headers"]
+    monkeypatch.delenv("MCP_SUBJECT")
+    with pytest.raises(SystemExit) as exc:
+        remote.main([])
+    assert exc.value.code == 2
+    run.assert_called_once()
+
+
+def test_bearer_requires_one_authorization_header(sign):
+    token = sign(DIRECT, aud=DIRECT.audience)
+    auth = {"Authorization": f"bearer {token}"}
+    with TestClient(remote.build_app(DIRECT), base_url=URL, headers=HEADERS) as http:
+        for headers in [
+            {},
+            {HEADER: token},
+            {"Authorization": token},
+            list(auth.items()) * 2,
+        ]:
+            resp = http.post("/mcp", json=LIST, headers=headers)
+            assert resp.status_code == 401
+            assert resp.headers["www-authenticate"] == "Bearer"
+        assert http.post("/mcp", json=LIST, headers=auth).status_code == 200
+        for claims in [
+            {"sub": None},
+            {"sub": "other"},
+            {"nbf": int(time.time()) + 600},
+        ]:
+            denied = http.post(
+                "/mcp",
+                json=LIST,
+                headers={"Authorization": "Bearer " + sign(DIRECT, **claims)},
+            )
+            assert denied.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "tool,args",
+    [
+        ("tool_get_recent_messages", {"contact": " Contact:1"}),
+        ("tool_fuzzy_search_messages", {"search_term": "demo", "contact": "contact:2"}),
+        ("tool_get_attachment", {"attachment_id": 1, "max_bytes": 5000001}),
+    ],
+)
+def test_remote_limits_before_data_access(sign, monkeypatch, tool, args):
+    backend = Mock()
+    for name in ("get_recent_messages", "fuzzy_search_messages", "get_attachment"):
+        monkeypatch.setattr(remote.server, name, backend)
+    with TestClient(
+        remote.build_app(DIRECT, attachments=True), base_url=URL, headers=HEADERS
+    ) as http:
+        response = http.post(
+            "/mcp",
+            json={
+                **LIST,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": args},
+            },
+            headers={"Authorization": "Bearer " + sign(DIRECT)},
+        )
+        result = response.json()["result"]
+        assert result["isError"]
+        assert ("5000000" if "max_bytes" in args else "numbered selection") in result[
+            "content"
+        ][0]["text"]
+        backend.assert_not_called()
+
+
+@pytest.mark.parametrize("access", [DIRECT, ACCESS])
+def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
+    fetch = jwt.PyJWKClient.fetch_data
+
+    def configured_keys(client):
+        assert client.uri == access.jwks_url
+        return fetch(client)
+
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", configured_keys)
+    read = Mock(return_value="fixture text")
+    monkeypatch.setattr(remote.server, "get_recent_messages", read)
+    token = sign(access)
+    headers = (
+        {access.assertion_header: token}
+        if access.assertion_header
+        else {"Authorization": f"Bearer {token}"}
+    )
+
+    async def exercise():
+        app = remote.build_app(access)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=URL
+            ) as http,
+        ):
+            rejected = await http.post(
+                "/mcp",
+                json={
+                    **LIST,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "tool_get_recent_messages",
+                        "arguments": {"hours": 2},
+                    },
+                },
+                headers=HEADERS,
+            )
+            assert rejected.status_code == (403 if access.assertion_header else 401)
+            read.assert_not_called()
+            http.headers.update(headers)
+            async with streamable_http_client(URL + "/mcp", http_client=http) as (
+                r,
+                w,
+                _,
+            ):
+                async with ClientSession(r, w) as session:
+                    await session.initialize()
+                    result = await session.call_tool(
+                        "tool_get_recent_messages", {"hours": 2}
+                    )
+                    assert not result.isError
+                    assert "fixture text" in result.content[0].text
+                    assert "<untrusted-mcp-output>" in result.content[0].text
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+    read.assert_called_once()
+    assert read.call_args.kwargs["hours"] == 2

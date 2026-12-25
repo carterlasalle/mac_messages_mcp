@@ -16,3 +16,4 @@ recursive-include fuzz *.py
 recursive-include memory-bank *.md
 recursive-include scripts *.py
 recursive-include tests *.py
+include docs/remote.md

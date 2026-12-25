@@ -509,24 +509,39 @@ dependencies = [
 dev = [
     { name = "black" },
     { name = "isort" },
+    { name = "mcp" },
     { name = "mypy" },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+remote = [
+    { name = "mcp" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.10.0" },
+    { name = "mac-messages-mcp", extras = ["remote"], marker = "extra == 'dev'" },
+    { name = "mcp", marker = "extra == 'remote'", specifier = ">=1.30,<2" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.2.0,<2.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "phonenumbers", specifier = ">=8.13.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pillow-heif", specifier = ">=0.13.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'remote'", specifier = ">=2.15,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "python-levenshtein", specifier = ">=0.23.0" },
+    { name = "starlette", marker = "extra == 'remote'", specifier = ">=0.40" },
     { name = "thefuzz", specifier = ">=0.20.0" },
+    { name = "uvicorn", marker = "extra == 'remote'", specifier = ">=0.30" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["remote", "dev"]
 
 [[package]]
 name = "markdown-it-py"
