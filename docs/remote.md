@@ -1,4 +1,4 @@
-# Remote MCP (experimental)
+# Remote MCP
 
 For local use, see [stdio](../README.md). For remote access, keep the Mac
 awake and signed in. Grant the server Full Disk Access. Your proxy and
@@ -65,5 +65,9 @@ Numbered selections and requests over 64 KiB are rejected.
 - `--attachments` enables attachment search, paths and inline images up to 5 MB.
 - `--send` enables texts to an E.164 number or email. It requires Messages
   Automation, stateful Streamable HTTP, SSE and client approval via MCP elicitation.
-  SMS/RCS fallback may apply. Check Messages before retrying a timeout.
+  SMS/RCS fallback may apply. Texts are limited to 4,096 characters.
+  Supply a fresh UUID as `idempotency_key` per send and reuse it on retries.
+  The Mac records approved keys before dispatch in `~/Library/Application Support/mac-messages-mcp/sends.db`.
+  A recorded key prevents a second attempt even if delivery failed. Check Messages
+  before using a new key.
   `MAC_MESSAGES_READ_ONLY=1` blocks sending.

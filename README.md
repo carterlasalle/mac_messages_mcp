@@ -26,7 +26,7 @@ Messages.app automation only when the client explicitly calls the send tool.
 > Access. Sending requires a Mac signed into Messages plus permission for the
 > launching app to automate Messages.
 
-For remote clients, see [Streamable HTTP with JWTs](docs/remote.md) (experimental).
+For remote clients, see [Streamable HTTP with JWTs](docs/remote.md).
 
 ## How it works
 

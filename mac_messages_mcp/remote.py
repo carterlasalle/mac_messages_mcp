@@ -3,10 +3,14 @@
 import argparse
 import logging
 import re
+import sqlite3
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from functools import partial, wraps
+from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 import jwt
@@ -22,6 +26,7 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -141,6 +146,9 @@ async def protect(
     ):
         return denied
 
+    if request.method == "OPTIONS" and "access-control-request-method" in headers:
+        return await call_next(request)
+
     # The SDK must only see the proxy assertion in gateway mode.
     values = headers.getlist(access.assertion_header or "authorization")
     forwarded = MutableHeaders(scope=request.scope)
@@ -158,15 +166,15 @@ async def protect(
     return response
 
 
-def explicit_contact(tool: Callable[..., Any]) -> Callable[..., Any]:
+def remote_read(tool: Callable[..., Any]) -> Callable[..., Any]:
     # Numbered selections share state across clients.
     @wraps(tool)
-    def checked(**kwargs: Any) -> Any:
+    async def checked(**kwargs: Any) -> Any:
         if str(kwargs.get("contact")).strip().lower().startswith("contact:"):
             raise ValueError(
                 "Specify a contact directly instead of a numbered selection"
             )
-        return tool(**kwargs)
+        return await run_in_threadpool(tool, **kwargs)
 
     return checked
 
@@ -179,11 +187,31 @@ def fetch_attachment(
     return server.tool_get_attachment(attachment_id, max_bytes)
 
 
-async def send_text(recipient: str, message: str, ctx: Context) -> str:
-    """Send a text to an E.164 number or email after client-mediated approval."""
+def send_once(key: UUID, **kwargs: Any) -> str:
+    folder = Path.home() / "Library/Application Support/mac-messages-mcp"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Commit before dispatch. A crash must not permit a second send.
+    with closing(sqlite3.connect(folder / "sends.db")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY)")
+        if not db.execute(
+            "INSERT OR IGNORE INTO sends VALUES (?)", (key.hex,)
+        ).rowcount:
+            return "Already attempted. Check Messages for delivery."
+    return server.send_message(**kwargs)
+
+
+async def send_text(
+    recipient: str,
+    message: Annotated[str, Field(max_length=4096)],
+    idempotency_key: UUID,
+    ctx: Context,
+) -> str:
+    """Send an approved text. Use a fresh UUID per message and reuse it for retries."""
     if not re.fullmatch(r"\+[1-9][0-9]{1,14}|[^@:\s]+@[^@:\s]+", recipient):
         raise ValueError("Specify an E.164 number or email address")
-    return await server.tool_send_message(recipient, message, ctx=ctx)
+    return await server._send_with_approval(
+        recipient, message, ctx, partial(send_once, idempotency_key)
+    )
 
 
 def build_app(
@@ -213,13 +241,16 @@ def build_app(
             allowed_hosts=[access.host], allowed_origins=[f"https://{access.host}"]
         ),
     )
-    mcp.add_tool(explicit_contact(server.tool_get_recent_messages))
-    mcp.add_tool(explicit_contact(server.tool_fuzzy_search_messages))
-    mcp.add_tool(server.tool_get_chats)
-    mcp.add_tool(server.tool_list_conversations)
+    for tool in (
+        server.tool_get_recent_messages,
+        server.tool_fuzzy_search_messages,
+        server.tool_get_chats,
+        server.tool_list_conversations,
+    ):
+        mcp.add_tool(remote_read(tool))
     if attachments:
-        mcp.add_tool(explicit_contact(server.tool_search_attachments))
-        mcp.add_tool(fetch_attachment, name="tool_get_attachment")
+        mcp.add_tool(remote_read(server.tool_search_attachments))
+        mcp.add_tool(remote_read(fetch_attachment), name="tool_get_attachment")
     if send:
         mcp.add_tool(
             send_text,
@@ -227,11 +258,24 @@ def build_app(
             annotations=ToolAnnotations(
                 readOnlyHint=False,
                 destructiveHint=True,
-                idempotentHint=False,
+                idempotentHint=True,
                 openWorldHint=True,
             ),
         )
     app = mcp.streamable_http_app()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[f"https://{access.host}"],
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "Last-Event-ID",
+        ],
+        expose_headers=["Mcp-Session-Id", "WWW-Authenticate"],
+    )
     app.add_middleware(BaseHTTPMiddleware, dispatch=partial(protect, access=access))
     return app
 

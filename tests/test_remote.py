@@ -3,7 +3,9 @@
 import asyncio
 import json
 import time
+from threading import get_ident
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import jwt
@@ -183,11 +185,11 @@ def test_send_session_requires_auth_on_every_request(sign, monkeypatch):
         )
         tools = {t["name"]: t for t in json.loads(data)["result"]["tools"]}
         assert "tool_schedule_message" not in tools
-        assert tools["tool_send_message"]["annotations"]["idempotentHint"] is False
-        assert set(tools["tool_send_message"]["inputSchema"]["properties"]) == {
-            "recipient",
-            "message",
-        }
+        send = tools["tool_send_message"]
+        assert send["annotations"]["idempotentHint"] is True
+        schema = send["inputSchema"]
+        assert set(schema["required"]) == {"recipient", "message", "idempotency_key"}
+        assert schema["properties"]["message"]["maxLength"] == 4096
 
 
 def test_read_only_blocks_send_mode(monkeypatch):
@@ -196,15 +198,54 @@ def test_read_only_blocks_send_mode(monkeypatch):
         remote.build_app(ACCESS, send=True)
 
 
-def test_text_send_forwards_approval_context(monkeypatch):
-    send = AsyncMock(return_value="simulated")
-    monkeypatch.setattr(remote.server, "tool_send_message", send)
-    ctx = Mock()
+def test_send_retry_after_uncertain_delivery(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
+    loop_thread = get_ident()
+    calls = []
+
+    def dispatch(**kwargs):
+        calls.append((get_ident(), kwargs["recipient"], kwargs["message"]))
+        raise TimeoutError("unknown delivery")
+
+    monkeypatch.setattr(remote.server, "send_message", dispatch)
+    ctx = AsyncMock()
+    key = uuid4()
     with pytest.raises(ValueError, match="E.164"):
-        asyncio.run(remote.send_text("contact:1", "test", ctx))
-    send.assert_not_awaited()
-    asyncio.run(remote.send_text("demo@example.org", "hello", ctx))
-    send.assert_awaited_once_with("demo@example.org", "hello", ctx=ctx)
+        asyncio.run(remote.send_text("contact:1", "test", key, ctx))
+    ctx.elicit.assert_not_awaited()
+    ctx.elicit.return_value.action = "decline"
+    args = ("demo@example.org", "hello", key, ctx)
+    asyncio.run(remote.send_text(*args))
+    assert not calls
+    ctx.elicit.return_value.action = "accept"
+    ctx.elicit.return_value.data.approve = True
+    result = asyncio.run(remote.send_text(*args))
+    assert "unknown delivery" in result
+    assert "Already attempted" in asyncio.run(remote.send_text(*args))
+    assert len(calls) == 1
+    assert calls[0][0] != loop_thread
+    assert calls[0][1:] == args[:2]
+    asyncio.run(remote.send_text(*args[:2], uuid4(), ctx))
+    assert len(calls) == 2
+
+
+def test_preflight_does_not_grant_access(client):
+    headers = {
+        "Origin": URL,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,mcp-session-id",
+    }
+    response = client.options("/mcp", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == URL
+    assert client.post("/mcp", headers={"Origin": URL}, json=LIST).status_code == 403
+    headers["Origin"] = "https://other.example.org"
+    assert client.options("/mcp", headers=headers).status_code == 403
+
+
+def test_reads_run_off_the_event_loop():
+    assert asyncio.run(remote.remote_read(get_ident)()) != get_ident()
 
 
 @pytest.mark.parametrize(
