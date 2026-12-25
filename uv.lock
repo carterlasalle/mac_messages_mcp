@@ -512,6 +512,7 @@ dev = [
     { name = "isort" },
     { name = "mcp" },
     { name = "mypy" },
+    { name = "pydantic-settings" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
     { name = "starlette" },
@@ -520,6 +521,7 @@ dev = [
 remote = [
     { name = "httpx" },
     { name = "mcp" },
+    { name = "pydantic-settings" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "starlette" },
     { name = "uvicorn" },
@@ -537,6 +539,7 @@ requires-dist = [
     { name = "phonenumbers", specifier = ">=8.13.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pillow-heif", specifier = ">=0.13.0" },
+    { name = "pydantic-settings", marker = "extra == 'remote'", specifier = ">=2.5,<3" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'remote'", specifier = ">=2.15,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "python-levenshtein", specifier = ">=0.23.0" },

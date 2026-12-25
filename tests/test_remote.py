@@ -3,7 +3,6 @@
 import asyncio
 import json
 import time
-from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -20,6 +19,7 @@ ACCESS = remote.Access(
     issuer="https://team.cloudflareaccess.com",
     jwks_url="https://team.cloudflareaccess.com/cdn-cgi/access/certs",
     audience="a" * 64,
+    subject="",
     email="owner@example.org",
     host="messages.example.org",
     assertion_header="Cf-Access-Jwt-Assertion",
@@ -29,12 +29,22 @@ DIRECT = remote.Access(
     jwks_url="https://keys.example.org/signing.json",
     audience="https://messages.example.org/mcp",
     subject="user-123",
+    email="",
+    assertion_header="",
     host=ACCESS.host,
 )
 URL = f"https://{ACCESS.host}"
 HEADER = "Cf-Access-Jwt-Assertion"
 HEADERS = {"Accept": "application/json, text/event-stream"}
 LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+def tool_call(name, **arguments):
+    return {
+        **LIST,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
 
 
 @pytest.fixture(scope="module")
@@ -210,7 +220,7 @@ def test_text_send_forwards_approval_context(monkeypatch):
 )
 def test_invalid_configuration(field, value):
     with pytest.raises(ValueError):
-        replace(ACCESS, **{field: value})
+        remote.Access(**{**ACCESS.model_dump(), field: value})
 
 
 def test_startup(monkeypatch):
@@ -283,11 +293,7 @@ def test_remote_limits_before_data_access(sign, monkeypatch, tool, args):
     ) as http:
         response = http.post(
             "/mcp",
-            json={
-                **LIST,
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": args},
-            },
+            json=tool_call(tool, **args),
             headers={"Authorization": "Bearer " + sign(DIRECT)},
         )
         result = response.json()["result"]
@@ -326,14 +332,7 @@ def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
         ):
             rejected = await http.post(
                 "/mcp",
-                json={
-                    **LIST,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "tool_get_recent_messages",
-                        "arguments": {"hours": 2},
-                    },
-                },
+                json=tool_call("tool_get_recent_messages", hours=2),
                 headers=HEADERS,
             )
             assert rejected.status_code == (403 if access.assertion_header else 401)
@@ -384,7 +383,7 @@ def test_oidc_discovery_and_explicit_override(monkeypatch):
     monkeypatch.setattr(httpx, "get", get)
     assert DIRECT.key_url() == DIRECT.jwks_url
     get.assert_not_called()
-    assert replace(DIRECT, jwks_url="").key_url() == DIRECT.jwks_url
+    assert DIRECT.model_copy(update={"jwks_url": ""}).key_url() == DIRECT.jwks_url
     assert get.call_args.args == (url,)
 
 
@@ -404,4 +403,4 @@ def test_invalid_discovery_prevents_startup(monkeypatch, issuer, uri):
     )
     monkeypatch.setattr(httpx, "get", Mock(return_value=response))
     with pytest.raises(ValueError, match="issuer|jwks_uri"):
-        remote.build_app(replace(DIRECT, jwks_url=""))
+        remote.build_app(DIRECT.model_copy(update={"jwks_url": ""}))

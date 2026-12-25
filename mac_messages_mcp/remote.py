@@ -2,11 +2,9 @@
 
 import argparse
 import logging
-import os
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from functools import wraps
+from functools import partial, wraps
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -19,11 +17,13 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers, MutableHeaders
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
 from starlette.responses import Response
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import server
 
@@ -43,41 +43,31 @@ def check_https(value: str, name: str) -> None:
         raise ValueError(f"{name} must be an HTTPS URL")
 
 
-@dataclass(frozen=True)
-class Access:
-    issuer: str
-    jwks_url: str
-    audience: str
-    host: str
-    subject: str = ""
-    email: str = ""
-    assertion_header: str = ""
+class Access(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="MCP_", frozen=True, hide_input_in_errors=True
+    )
 
-    def __post_init__(self) -> None:
+    issuer: str
+    audience: str = Field(pattern=r"\S")
+    host: str = Field(max_length=253, pattern=rf"^{_LABEL}(?:\.{_LABEL})+$")
+    jwks_url: str = ""
+    subject: str = ""
+    email: str = Field("", pattern=r"^(?:[^@\s,]+@[^@\s,]+)?$")
+    assertion_header: str = Field("", pattern=r"^(?:[A-Za-z][A-Za-z0-9-]*)?$")
+
+    def model_post_init(self, context: Any) -> None:
         check_https(self.issuer, "MCP_ISSUER")
         if "?" in self.issuer:
             raise ValueError("MCP_ISSUER cannot contain a query")
         if self.jwks_url:
             check_https(self.jwks_url, "MCP_JWKS_URL")
-        if not self.audience.strip():
-            raise ValueError("MCP_AUDIENCE is required")
         if (
-            bool(self.subject.strip()) == bool(self.email)
+            bool(self.subject) == bool(self.email)
             or self.subject != self.subject.strip()
         ):
             raise ValueError("Set exactly one of MCP_SUBJECT or MCP_EMAIL")
-        if self.email and not re.fullmatch(r"[^@\s,]+@[^@\s,]+", self.email):
-            raise ValueError("MCP_EMAIL must be one email address")
-        if len(self.host) > 253 or not re.fullmatch(
-            rf"{_LABEL}(?:\.{_LABEL})+", self.host
-        ):
-            raise ValueError(
-                "MCP_HOST must be a public hostname without scheme or path"
-            )
-        if self.assertion_header and (
-            not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", self.assertion_header)
-            or self.assertion_header.lower() == "authorization"
-        ):
+        if self.assertion_header.lower() == "authorization":
             raise ValueError("MCP_ASSERTION_HEADER must be a separate HTTP header name")
 
     def key_url(self) -> str:
@@ -132,52 +122,40 @@ class JWTVerifier:
             return None
 
 
-def protect(app: ASGIApp, access: Access) -> ASGIApp:
-    async def origin(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "lifespan":
-            await app(scope, receive, send)
-            return
-        if scope["type"] != "http":
-            await send({"type": "websocket.close"})
-            return
+async def protect(
+    request: Request, call_next: RequestResponseEndpoint, *, access: Access
+) -> Response:
+    headers = request.headers
+    denied = Response(status_code=403, headers={"Cache-Control": "no-store"})
+    if headers.getlist("host") != [access.host]:
+        return denied
+    path = request.scope["path"]
+    if (
+        not access.assertion_header
+        and path == "/.well-known/oauth-protected-resource/mcp"
+    ):
+        return await call_next(request)
+    if path != "/mcp" or headers.getlist("origin") not in (
+        [],
+        [f"https://{access.host}"],
+    ):
+        return denied
 
-        async def no_store(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
-            await send(message)
-
-        headers = Headers(scope=scope)
-        if headers.getlist("host") != [access.host]:
-            await Response(status_code=403)(scope, receive, no_store)
-            return
-        if (
-            not access.assertion_header
-            and scope["path"] == "/.well-known/oauth-protected-resource/mcp"
-        ):
-            await app(scope, receive, send)
-            return
-        if scope["path"] != "/mcp" or headers.getlist("origin") not in (
-            [],
-            [f"https://{access.host}"],
-        ):
-            await Response(status_code=403)(scope, receive, no_store)
-            return
-
-        # Never fall back to a caller's bearer token behind an assertion proxy.
-        values = headers.getlist(access.assertion_header or "authorization")
-        if access.assertion_header:
-            if len(values) != 1 or not values[0]:
-                await Response(status_code=403)(scope, receive, no_store)
-                return
-            MutableHeaders(scope=scope)["Authorization"] = "Bearer " + values[0]
-        elif len(values) > 1:
-            del MutableHeaders(scope=scope)["Authorization"]
-        try:
-            await app(scope, receive, no_store)
-        except jwt.PyJWKClientConnectionError:
-            await Response(status_code=503)(scope, receive, no_store)
-
-    return origin
+    # The SDK must only see the proxy assertion in gateway mode.
+    values = headers.getlist(access.assertion_header or "authorization")
+    forwarded = MutableHeaders(scope=request.scope)
+    if access.assertion_header:
+        if len(values) != 1 or not values[0]:
+            return denied
+        forwarded["Authorization"] = "Bearer " + values[0]
+    elif len(values) > 1:
+        del forwarded["Authorization"]
+    try:
+        response = await call_next(request)
+    except jwt.PyJWKClientConnectionError:
+        response = Response(status_code=503)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def explicit_contact(tool: Callable[..., Any]) -> Callable[..., Any]:
@@ -254,7 +232,7 @@ def build_app(
             ),
         )
     app = mcp.streamable_http_app()
-    app.add_middleware(protect, access=access)
+    app.add_middleware(BaseHTTPMiddleware, dispatch=partial(protect, access=access))
     return app
 
 
@@ -273,16 +251,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not 1 <= args.port <= 65535:
         parser.error("Port must be between 1 and 65535")
     try:
-        access = Access(
-            issuer=os.environ.get("MCP_ISSUER", ""),
-            jwks_url=os.environ.get("MCP_JWKS_URL", ""),
-            audience=os.environ.get("MCP_AUDIENCE", ""),
-            host=os.environ.get("MCP_HOST", ""),
-            subject=os.environ.get("MCP_SUBJECT", ""),
-            email=os.environ.get("MCP_EMAIL", ""),
-            assertion_header=os.environ.get("MCP_ASSERTION_HEADER", ""),
-        )
-        app = build_app(access, attachments=args.attachments, send=args.send)
+        app = build_app(Access(), attachments=args.attachments, send=args.send)
     except httpx.HTTPError:
         parser.error("OIDC discovery failed. Check MCP_ISSUER or set MCP_JWKS_URL.")
     except ValueError as exc:
