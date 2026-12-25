@@ -7,27 +7,29 @@ client can see private messages.
 Run `uv sync --frozen --extra remote` and choose a setup below. Both bind
 to `127.0.0.1:8765` by default. Preserve the public Host header.
 
-## Bearer JWT
+The server discovers signing keys from the issuer’s OpenID Connect metadata.
+Set `MCP_JWKS_URL` to an HTTPS key set URL to skip discovery.
 
-Route only `https://messages.example.org/mcp` to `http://127.0.0.1:8765/mcp`.
-Forward `Authorization: Bearer <token>` on every request. Use short-lived
-RS256 tokens with a key ID, expiration, dedicated audience and stable subject.
-Copy the exact issuer and JWKS URL from your provider.
+## OAuth bearer tokens
+
+Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the Mac.
+Preserve the Authorization header. The SDK advertises your authorization
+server to clients. Configure it to issue short-lived RS256 access tokens
+with a key ID, expiration, dedicated audience and stable subject. Use the
+exact issuer URL, including any trailing slash.
 
 ```sh
 export MCP_HOST=messages.example.org
 export MCP_ISSUER=https://login.example.org/tenant/
-export MCP_JWKS_URL=https://keys.example.org/signing.json
 export MCP_AUDIENCE=https://messages.example.org/mcp
 export MCP_SUBJECT=user-123
-unset MCP_EMAIL MCP_ASSERTION_HEADER
+unset MCP_EMAIL MCP_ASSERTION_HEADER MCP_JWKS_URL
 .venv/bin/python -m mac_messages_mcp.remote
 ```
 
 ## OAuth gateway example with Cloudflare Access
 
-For interactive login, use a gateway that handles OAuth discovery and issues
-signed assertions. Setting `MCP_ASSERTION_HEADER` disables bearer auth.
+A gateway can handle OAuth and forward signed assertions. Setting `MCP_ASSERTION_HEADER` disables bearer auth.
 The gateway must overwrite this header. Use `MCP_EMAIL` instead of
 `MCP_SUBJECT` only when the gateway verifies ownership.
 
@@ -38,11 +40,10 @@ allow only your email and copy the application AUD tag.
 ```sh
 export MCP_HOST=messages.example.org
 export MCP_ISSUER=https://example-team.cloudflareaccess.com
-export MCP_JWKS_URL="$MCP_ISSUER/cdn-cgi/access/certs"
 export MCP_AUDIENCE='replace-with-the-Access-application-AUD-tag'
 export MCP_EMAIL=owner@example.org
 export MCP_ASSERTION_HEADER=Cf-Access-Jwt-Assertion
-unset MCP_SUBJECT
+unset MCP_SUBJECT MCP_JWKS_URL
 .venv/bin/python -m mac_messages_mcp.remote
 ```
 

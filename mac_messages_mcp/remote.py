@@ -10,12 +10,15 @@ from functools import wraps
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
+import httpx
 import jwt
 import uvicorn
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import AnyHttpUrl, Field
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
@@ -25,6 +28,19 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import server
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+
+
+def check_https(value: str, name: str) -> None:
+    url = urlsplit(value)
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username is not None
+        or "#" in value
+        or any(c.isspace() for c in value)
+        or url.port == 0
+    ):
+        raise ValueError(f"{name} must be an HTTPS URL")
 
 
 @dataclass(frozen=True)
@@ -38,17 +54,11 @@ class Access:
     assertion_header: str = ""
 
     def __post_init__(self) -> None:
-        for name, value in (("ISSUER", self.issuer), ("JWKS_URL", self.jwks_url)):
-            url = urlsplit(value)
-            if (
-                url.scheme != "https"
-                or not url.hostname
-                or url.username is not None
-                or url.fragment
-                or any(c.isspace() for c in value)
-                or url.port == 0
-            ):
-                raise ValueError(f"MCP_{name} must be an HTTPS URL")
+        check_https(self.issuer, "MCP_ISSUER")
+        if "?" in self.issuer:
+            raise ValueError("MCP_ISSUER cannot contain a query")
+        if self.jwks_url:
+            check_https(self.jwks_url, "MCP_JWKS_URL")
         if not self.audience.strip():
             raise ValueError("MCP_AUDIENCE is required")
         if (
@@ -70,24 +80,32 @@ class Access:
         ):
             raise ValueError("MCP_ASSERTION_HEADER must be a separate HTTP header name")
 
-    def token(self, headers: Headers) -> str | None:
-        values = headers.getlist(self.assertion_header or "authorization")
-        if len(values) != 1:
-            return None
-        if self.assertion_header:
-            return values[0]
-        scheme, _, token = values[0].partition(" ")
-        return token if scheme.lower() == "bearer" else None
+    def key_url(self) -> str:
+        if self.jwks_url:
+            return self.jwks_url
+        url = self.issuer.rstrip("/") + "/.well-known/openid-configuration"
+        response = httpx.get(url, timeout=5)
+        response.raise_for_status()
+        metadata = response.json()
+        if not isinstance(metadata, dict) or metadata.get("issuer") != self.issuer:
+            raise ValueError("OIDC issuer does not match MCP_ISSUER")
+        uri = metadata.get("jwks_uri")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("Missing OIDC jwks_uri")
+        check_https(uri, "jwks_uri")
+        return uri
 
 
-def protect(app: ASGIApp, access: Access) -> ASGIApp:
-    keys = jwt.PyJWKClient(access.jwks_url, timeout=5)
+class JWTVerifier:
+    def __init__(self, access: Access) -> None:
+        self.access = access
+        self.keys = jwt.PyJWKClient(access.key_url(), timeout=5)
 
-    identity = "sub" if access.subject else "email"
-
-    def authorized(token: str) -> bool:
+    async def verify_token(self, token: str) -> AccessToken | None:
+        access = self.access
+        identity = "sub" if access.subject else "email"
         try:
-            key = keys.get_signing_key_from_jwt(token)
+            key = await run_in_threadpool(self.keys.get_signing_key_from_jwt, token)
             claims = jwt.decode(
                 token,
                 key.key,
@@ -96,14 +114,25 @@ def protect(app: ASGIApp, access: Access) -> ASGIApp:
                 audience=access.audience,
                 options={"require": ["exp", identity]},
             )
+            if claims[identity] != (access.subject or access.email):
+                return None
             if access.email and claims.get("email_verified", True) is not True:
-                return False
-            return claims[identity] == (access.subject or access.email)
+                return None
+            return AccessToken(
+                token=token,
+                client_id=claims.get("client_id") or claims.get("azp") or "",
+                subject=claims[identity],
+                expires_at=claims["exp"],
+                scopes=[],
+                claims={"iss": access.issuer},
+            )
         except jwt.PyJWKClientConnectionError:
             raise
         except (jwt.PyJWTError, ValueError, TypeError):
-            return False
+            return None
 
+
+def protect(app: ASGIApp, access: Access) -> ASGIApp:
     async def origin(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await app(scope, receive, send)
@@ -118,28 +147,35 @@ def protect(app: ASGIApp, access: Access) -> ASGIApp:
             await send(message)
 
         headers = Headers(scope=scope)
+        if headers.getlist("host") != [access.host]:
+            await Response(status_code=403)(scope, receive, no_store)
+            return
         if (
-            scope["path"] != "/mcp"
-            or headers.getlist("host") != [access.host]
-            or headers.getlist("origin") not in ([], [f"https://{access.host}"])
+            not access.assertion_header
+            and scope["path"] == "/.well-known/oauth-protected-resource/mcp"
+        ):
+            await app(scope, receive, send)
+            return
+        if scope["path"] != "/mcp" or headers.getlist("origin") not in (
+            [],
+            [f"https://{access.host}"],
         ):
             await Response(status_code=403)(scope, receive, no_store)
             return
-        token = access.token(headers)
+
+        # Never fall back to a caller's bearer token behind an assertion proxy.
+        values = headers.getlist(access.assertion_header or "authorization")
+        if access.assertion_header:
+            if len(values) != 1 or not values[0]:
+                await Response(status_code=403)(scope, receive, no_store)
+                return
+            MutableHeaders(scope=scope)["Authorization"] = "Bearer " + values[0]
+        elif len(values) > 1:
+            del MutableHeaders(scope=scope)["Authorization"]
         try:
-            valid = token and await run_in_threadpool(authorized, token)
-        except (jwt.PyJWKClientConnectionError, OSError):
+            await app(scope, receive, no_store)
+        except jwt.PyJWKClientConnectionError:
             await Response(status_code=503)(scope, receive, no_store)
-            return
-        if not valid:
-            error = (
-                Response(status_code=403)
-                if access.assertion_header
-                else Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
-            )
-            await error(scope, receive, no_store)
-            return
-        await app(scope, receive, no_store)
 
     return origin
 
@@ -185,6 +221,16 @@ def build_app(
         stateless_http=not send,
         json_response=not send,
         max_request_body_size=65536,
+        token_verifier=JWTVerifier(access),
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(access.issuer),
+            resource_server_url=(
+                None
+                if access.assertion_header
+                else AnyHttpUrl(f"https://{access.host}/mcp")
+            ),
+            validate_token_resource=False,  # JWTVerifier checks the configured audience.
+        ),
         transport_security=TransportSecuritySettings(
             allowed_hosts=[access.host], allowed_origins=[f"https://{access.host}"]
         ),
@@ -237,6 +283,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             assertion_header=os.environ.get("MCP_ASSERTION_HEADER", ""),
         )
         app = build_app(access, attachments=args.attachments, send=args.send)
+    except httpx.HTTPError:
+        parser.error("OIDC discovery failed. Check MCP_ISSUER or set MCP_JWKS_URL.")
     except ValueError as exc:
         parser.error(str(exc))
     logging.getLogger("mac_messages_mcp").setLevel(logging.WARNING)

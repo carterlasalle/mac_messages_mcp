@@ -89,7 +89,7 @@ def client(sign):
 )
 def test_wrong_claims(client, sign, claims):
     response = client.post("/mcp", json=LIST, headers={HEADER: sign(**claims)})
-    assert response.status_code == 403
+    assert response.status_code == 401
     assert response.headers["cache-control"] == "no-store"
 
 
@@ -98,10 +98,13 @@ def test_require_one_assertion_and_public_host(client, sign):
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     wrong_key = sign(signing_key=other)
     for headers in [
+        {HEADER: "invalid", "Authorization": f"Bearer {token}"},
+        {HEADER: wrong_key},
+    ]:
+        assert client.post("/mcp", json=LIST, headers=headers).status_code == 401
+    for headers in [
         {},
         {"Authorization": f"Bearer {token}"},
-        {HEADER: "invalid"},
-        {HEADER: wrong_key},
         [(HEADER, token), (HEADER, token)],
         {HEADER: token, "Host": "localhost"},
         {HEADER: token, "Origin": "https://other.example.org"},
@@ -248,7 +251,7 @@ def test_bearer_requires_one_authorization_header(sign):
         ]:
             resp = http.post("/mcp", json=LIST, headers=headers)
             assert resp.status_code == 401
-            assert resp.headers["www-authenticate"] == "Bearer"
+            assert resp.headers["www-authenticate"].startswith("Bearer ")
         assert http.post("/mcp", json=LIST, headers=auth).status_code == 200
         for claims in [
             {"sub": None},
@@ -353,3 +356,52 @@ def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
     read.assert_called_once()
     assert read.call_args.kwargs["hours"] == 2
+
+
+def test_client_can_follow_auth_challenge(sign):
+    with TestClient(remote.build_app(DIRECT), base_url=URL, headers=HEADERS) as http:
+        response = http.post("/mcp", json=LIST)
+        assert response.status_code == 401
+        metadata_url = URL + "/.well-known/oauth-protected-resource/mcp"
+        assert (
+            f'resource_metadata="{metadata_url}"'
+            in response.headers["www-authenticate"]
+        )
+        metadata = http.get(metadata_url)
+        assert metadata.status_code == 200
+        assert metadata.json()["resource"] == URL + "/mcp"
+        assert metadata.json()["authorization_servers"] == [DIRECT.issuer]
+
+
+def test_oidc_discovery_and_explicit_override(monkeypatch):
+    url = DIRECT.issuer + ".well-known/openid-configuration"
+    metadata = {"issuer": DIRECT.issuer, "jwks_uri": DIRECT.jwks_url}
+    get = Mock(
+        return_value=httpx.Response(
+            200, json=metadata, request=httpx.Request("GET", url)
+        )
+    )
+    monkeypatch.setattr(httpx, "get", get)
+    assert DIRECT.key_url() == DIRECT.jwks_url
+    get.assert_not_called()
+    assert replace(DIRECT, jwks_url="").key_url() == DIRECT.jwks_url
+    assert get.call_args.args == (url,)
+
+
+@pytest.mark.parametrize(
+    "issuer,uri",
+    [
+        ("https://other.example.org", DIRECT.jwks_url),
+        (DIRECT.issuer, "http://keys.example.org/keys"),
+        (DIRECT.issuer, None),
+    ],
+)
+def test_invalid_discovery_prevents_startup(monkeypatch, issuer, uri):
+    response = httpx.Response(
+        200,
+        json={"issuer": issuer, "jwks_uri": uri},
+        request=httpx.Request("GET", DIRECT.issuer),
+    )
+    monkeypatch.setattr(httpx, "get", Mock(return_value=response))
+    with pytest.raises(ValueError, match="issuer|jwks_uri"):
+        remote.build_app(replace(DIRECT, jwks_url=""))

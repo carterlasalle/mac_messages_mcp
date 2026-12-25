@@ -508,6 +508,7 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "black" },
+    { name = "httpx" },
     { name = "isort" },
     { name = "mcp" },
     { name = "mypy" },
@@ -517,6 +518,7 @@ dev = [
     { name = "uvicorn" },
 ]
 remote = [
+    { name = "httpx" },
     { name = "mcp" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "starlette" },
@@ -526,6 +528,7 @@ remote = [
 [package.metadata]
 requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
+    { name = "httpx", marker = "extra == 'remote'", specifier = ">=0.27,<1" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.10.0" },
     { name = "mac-messages-mcp", extras = ["remote"], marker = "extra == 'dev'" },
     { name = "mcp", marker = "extra == 'remote'", specifier = ">=1.30,<2" },
