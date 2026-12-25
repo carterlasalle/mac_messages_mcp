@@ -2,10 +2,11 @@
 """Mac Messages MCP - Entry point fixed for proper MCP protocol implementation."""
 
 import argparse
+import asyncio
 import logging
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Annotated
 
@@ -308,6 +309,27 @@ async def tool_send_message(
     conversations. Use tool_find_contact first when a name is ambiguous, and
     tool_check_imessage_availability when delivery capability is uncertain.
     """
+    return await _send_with_approval(
+        recipient,
+        message,
+        ctx,
+        send_message,
+        group_chat=group_chat,
+        attachment_paths=attachment_paths,
+        confirm=confirm,
+    )
+
+
+async def _send_with_approval(
+    recipient: str,
+    message: str,
+    ctx: Context | None,
+    dispatch: Callable[..., str],
+    *,
+    group_chat: bool = False,
+    attachment_paths: list[str] | None = None,
+    confirm: bool = True,
+) -> str:
     if is_read_only():
         return "Error: server is read-only; sending messages is disabled."
     if not confirm:
@@ -354,7 +376,8 @@ async def tool_send_message(
         return f"Send cancelled: the user did not approve it ({action})."
 
     try:
-        result = send_message(
+        result = await asyncio.to_thread(
+            dispatch,
             recipient=recipient,
             message=message,
             group_chat=group_chat,

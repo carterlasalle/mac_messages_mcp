@@ -26,6 +26,8 @@ Messages.app automation only when the client explicitly calls the send tool.
 > Access. Sending requires a Mac signed into Messages plus permission for the
 > launching app to automate Messages.
 
+For remote clients, see [Streamable HTTP with JWTs](docs/remote.md).
+
 ## How it works
 
 ```mermaid
@@ -42,9 +44,9 @@ flowchart LR
 ```
 
 Everything the client reads comes from the local SQLite databases, opened
-read-only. Everything that leaves the machine goes out through Messages.app,
-under an explicit send tool call. Message- and contact-derived text is fenced as
-untrusted data on the way back to the model.
+read-only. Replies go back to your MCP client. Outgoing texts go through
+Messages.app on explicit request. The server marks message and contact text
+as untrusted before returning it to the model.
 
 ## Capabilities
 
@@ -472,7 +474,8 @@ AppleScript into Messages.app. Model-facing payloads pass through
   `query_only`.
 - The server does not upload, mirror, index, or maintain its own message
   archive.
-- Results are written to the local MCP stdio connection started by your client.
+- Results use local stdio by default. In remote mode, your proxy and client
+  provider can see messages and verification codes.
 - Messages/Contacts-derived tool and resource output is structurally
   neutralized (embedded newlines and ASCII controls cannot form extra
   transcript lines; invisible, format, and bidi characters are shown as
