@@ -36,9 +36,14 @@ class _RateLimiter:
 
         Returns None on success, or an error string when over the limit.
         The send timestamp is NOT recorded when over the limit.
+        Uses time.monotonic() so the window is immune to wall-clock adjustments.
         """
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
+            if self._per_day == 0 and self._per_minute == 0:
+                # Both windows disabled; skip history recording entirely.
+                return None
+
             # Drop entries older than 24 hours to keep the deque bounded
             cutoff_day = now - 86400
             while self._timestamps and self._timestamps[0] < cutoff_day:
@@ -62,9 +67,21 @@ class _RateLimiter:
 
 
 def _build_rate_limiter() -> _RateLimiter:
-    """Read env vars and return a configured _RateLimiter instance."""
-    per_minute = int(os.environ.get("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", "10"))
-    per_day = int(os.environ.get("MAC_MESSAGES_RATE_LIMIT_PER_DAY", "100"))
+    """Read env vars and return a configured _RateLimiter instance.
+
+    Non-integer or negative values fall back to the built-in defaults rather
+    than raising ValueError during module import.
+    """
+    def _parse_limit(env_var: str, default: int) -> int:
+        raw = os.environ.get(env_var, str(default))
+        try:
+            value = int(raw)
+        except ValueError:
+            return default
+        return max(0, value)
+
+    per_minute = _parse_limit("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", 10)
+    per_day = _parse_limit("MAC_MESSAGES_RATE_LIMIT_PER_DAY", 100)
     return _RateLimiter(per_minute, per_day)
 
 

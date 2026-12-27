@@ -19,8 +19,8 @@ class TestRateLimiter(unittest.TestCase):
     def test_blocks_send_over_per_minute_limit(self):
         """The 4th send within a minute is refused when cap is 3."""
         limiter = _RateLimiter(per_minute=3, per_day=100)
-        for _ in range(3):
-            limiter.check_and_record()
+        for i in range(3):
+            self.assertIsNone(limiter.check_and_record(), msg=f"setup send {i} unexpectedly refused")
         result = limiter.check_and_record()
         self.assertIsNotNone(result)
         self.assertIn("per minute", result)
@@ -29,8 +29,8 @@ class TestRateLimiter(unittest.TestCase):
     def test_blocks_send_over_per_day_limit(self):
         """Sends beyond the daily cap are refused."""
         limiter = _RateLimiter(per_minute=0, per_day=5)
-        for _ in range(5):
-            limiter.check_and_record()
+        for i in range(5):
+            self.assertIsNone(limiter.check_and_record(), msg=f"setup send {i} unexpectedly refused")
         result = limiter.check_and_record()
         self.assertIsNotNone(result)
         self.assertIn("per day", result)
@@ -51,14 +51,18 @@ class TestRateLimiter(unittest.TestCase):
 
     def test_refused_send_does_not_consume_quota(self):
         """A refused call must not count against the quota."""
+        import time
         limiter = _RateLimiter(per_minute=2, per_day=100)
-        limiter.check_and_record()
-        limiter.check_and_record()
+        self.assertIsNone(limiter.check_and_record())
+        self.assertIsNone(limiter.check_and_record())
         # This call is refused
         refused = limiter.check_and_record()
         self.assertIsNotNone(refused)
+        # The refusal must not have added a timestamp.
+        with limiter._lock:
+            count_before_clear = len(limiter._timestamps)
+        self.assertEqual(count_before_clear, 2, "refused call must not append a timestamp")
         # Simulate a minute passing so the window clears
-        import time
         with limiter._lock:
             limiter._timestamps.clear()
         # Now 2 fresh sends should succeed again
@@ -69,8 +73,8 @@ class TestRateLimiter(unittest.TestCase):
         """Sends older than 60 seconds no longer count against the per-minute cap."""
         import time
         limiter = _RateLimiter(per_minute=2, per_day=100)
-        # Manually insert old timestamps (65 seconds ago)
-        old_ts = time.time() - 65
+        # Manually insert old monotonic timestamps (65 seconds ago)
+        old_ts = time.monotonic() - 65
         with limiter._lock:
             limiter._timestamps.append(old_ts)
             limiter._timestamps.append(old_ts)
