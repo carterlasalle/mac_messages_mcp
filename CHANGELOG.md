@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or marking a message read; or saving drafts. The server refuses those requests
   rather than faking them.
 
+### Fixed
+- `send_message` now falls back to the SMS/RCS account when Messages accepts
+  an iMessage send and then fails asynchronously (Messages error 22, e.g. a
+  phone number not registered with iMessage), instead of reporting failure.
+  Previously the SMS fallback only ran when AppleScript raised an error.
+
 ### Security
 - `tool_send_message` and `tool_schedule_message` now always require human approval through MCP elicitation and refuse `confirm=false`; clients without elicitation support are refused instead of sending.
 - Outgoing attachments are disabled by default. `MAC_MESSAGES_ATTACHMENT_DIRS` lists allowed directories; paths are checked after `realpath`, and hidden paths, `~/.ssh`, and `~/Library` are always denied. Scheduled jobs re-validate attachments at send time.
