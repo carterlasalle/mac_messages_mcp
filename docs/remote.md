@@ -64,8 +64,13 @@ Numbered selections and requests over 64 KiB are rejected.
 
 - `--attachments` enables attachment search, paths and inline images up to 5 MB.
 - `--send` enables texts to an E.164 number or email. It requires Messages
-  Automation, stateful Streamable HTTP, SSE and client approval via MCP elicitation.
-  SMS/RCS fallback may apply. Texts are limited to 4,096 characters.
+  Automation, MCP protocol `2026-07-28` for multi-round-trip approval via MCP
+  elicitation, and `MAC_MESSAGES_READ_ONLY` unset. The HTTP app runs stateless
+  with JSON responses; older-protocol clients cannot approve sends. SMS/RCS
+  fallback may apply, and the default send rate limit is 10 per rolling minute
+  and 100 per rolling 24 hours (`MAC_MESSAGES_RATE_LIMIT_PER_MINUTE` and
+  `MAC_MESSAGES_RATE_LIMIT_PER_DAY`; `0` disables a window).
+  Texts are limited to 4,096 characters.
   Supply a fresh UUID as `idempotency_key` per send and reuse it on retries.
   The Mac records approved keys before dispatch in `~/Library/Application Support/mac-messages-mcp/sends.db`.
   A recorded key prevents a second attempt even if delivery failed. Check Messages

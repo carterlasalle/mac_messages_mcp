@@ -17,7 +17,13 @@ import jwt
 import uvicorn
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import (
+    Elicit,
+    ElicitationResult,
+    MCPServer,
+    Resolve,
+)
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
@@ -167,7 +173,7 @@ def remote_read(tool: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(tool)
     async def checked(**kwargs: Any) -> Any:
         if str(kwargs.get("contact")).strip().lower().startswith("contact:"):
-            raise ValueError("Use a direct contact instead of a numbered selection")
+            raise ToolError("Use a direct contact instead of a numbered selection")
         return await run_in_threadpool(tool, **kwargs)
 
     return checked
@@ -193,17 +199,37 @@ def send_once(key: UUID, **kwargs: Any) -> str:
     return server.send_message(**kwargs)
 
 
+def _is_remote_send_recipient(recipient: str) -> bool:
+    return re.fullmatch(r"\+[1-9][0-9]{1,14}|[^@:\s]+@[^@:\s]+", recipient) is not None
+
+
+async def _resolve_remote_send_approval(
+    recipient: str,
+    message: str,
+) -> server._SendConfirmation | Elicit[server._SendConfirmation]:
+    """Ask the user to approve one remote send on any MCP protocol era."""
+    if not _is_remote_send_recipient(recipient):
+        return server._SendConfirmation(approve=False)
+    return Elicit(
+        server._send_approval_prompt(recipient, message, False, []),
+        server._SendConfirmation,
+    )
+
+
 async def send_text(
     recipient: str,
     message: Annotated[str, Field(max_length=4096)],
     idempotency_key: UUID,
-    ctx: Context,
+    approval: Annotated[
+        ElicitationResult[server._SendConfirmation],
+        Resolve(_resolve_remote_send_approval),
+    ],
 ) -> str:
     """Send an approved text. Use a fresh UUID per message and reuse it for retries."""
-    if not re.fullmatch(r"\+[1-9][0-9]{1,14}|[^@:\s]+@[^@:\s]+", recipient):
-        raise ValueError("Specify an E.164 number or email address")
+    if not _is_remote_send_recipient(recipient):
+        raise ToolError("Specify an E.164 number or email address")
     return await server._send_with_approval(
-        recipient, message, ctx, partial(send_once, idempotency_key)
+        recipient, message, approval, partial(send_once, idempotency_key)
     )
 
 
@@ -213,14 +239,11 @@ def build_app(
     if send and server.is_read_only():
         raise ValueError("Cannot enable sending in read-only mode")
     origin = f"https://{access.host}"
-    # Elicitation needs a session and an SSE response stream.
-    mcp = FastMCP(
+    mcp = MCPServer(
         "MessageBridge",
+        version=server.__version__,
         instructions=server.mcp.instructions,
         log_level="WARNING",
-        stateless_http=not send,
-        json_response=not send,
-        max_request_body_size=65536,
         token_verifier=JWTVerifier(access),
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(access.issuer),
@@ -228,9 +251,6 @@ def build_app(
                 None if access.assertion_header else AnyHttpUrl(origin + "/mcp")
             ),
             validate_token_resource=False,  # JWTVerifier checks the configured audience.
-        ),
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=[access.host], allowed_origins=[origin]
         ),
     )
     for tool in (
@@ -254,7 +274,14 @@ def build_app(
                 openWorldHint=True,
             ),
         )
-    app = mcp.streamable_http_app()
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        max_request_body_size=65536,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[access.host], allowed_origins=[origin]
+        ),
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[origin],

@@ -195,8 +195,8 @@ def test_attacker_fence_lookalike_is_fully_reserialized():
     assert result != crafted
 
 
-def test_preserves_fastmcp_image_payload():
-    from mcp.server.fastmcp import Image
+def test_preserves_mcp_image_payload():
+    from mcp.server.mcpserver import Image
 
     image = Image(data=b"\x89PNG\r\n", format="png")
     result = present_untrusted_output(
@@ -224,7 +224,7 @@ def test_low_visible_ratio_warning():
 
 
 def test_presents_dict_values_and_preserves_images():
-    from mcp.server.fastmcp import Image
+    from mcp.server.mcpserver import Image
 
     image = Image(data=b"\x89PNG\r\n", format="png")
     result = present_untrusted_output({"note": "a\nb", "img": image})
@@ -440,7 +440,7 @@ def test_get_attachment_path_and_filename(mock_query, tmp_path):
 
 @patch("mac_messages_mcp.messages.query_messages_db")
 def test_get_attachment_keeps_image_bytes(mock_query):
-    from mcp.server.fastmcp import Image
+    from mcp.server.mcpserver import Image
 
     jpeg_bytes = bytes.fromhex("ffd8ffe000104a46494600010100000100010000ffd9")
     with tempfile.TemporaryDirectory() as tmp:

@@ -1,5 +1,6 @@
 """Tests for the server's transport selection and streamable HTTP guards."""
 
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -50,13 +51,12 @@ def test_parser_defaults():
 def test_http_path_option_sets_endpoint(no_network, monkeypatch):
     _, uvicorn_run = no_network
     monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
-    original = server.mcp.settings.streamable_http_path
-    try:
-        server.run_server(["--transport", "streamable-http", "--path", "/messages"])
-        assert server.mcp.settings.streamable_http_path == "/messages"
-        uvicorn_run.assert_called_once()
-    finally:
-        server.mcp.settings.streamable_http_path = original
+
+    server.run_server(["--transport", "streamable-http", "--path", "/messages"])
+
+    uvicorn_run.assert_called_once()
+    app = uvicorn_run.call_args.args[0]
+    assert any(route.path == "/messages" for route in app.app.routes)
 
 
 def test_http_refuses_relative_path(no_network, monkeypatch, capsys):
@@ -187,17 +187,8 @@ def test_middleware_passes_correct_token_to_app():
     assert response.content == b"reached-mcp-app"
 
 
-def test_real_http_app_enables_dns_rebinding_protection():
-    server.build_http_app(TOKEN)
-
-    security = server.mcp.settings.transport_security
-    assert security is not None
-    assert security.enable_dns_rebinding_protection is True
-
-
-# In-process integration: the real FastMCP streamable HTTP app behind auth, no
-# socket, send paths mocked. The session manager runs once per process, so one
-# module-scoped lifespan serves every test below.
+# In-process integration: the real MCPServer streamable HTTP app behind auth, no
+# socket, send paths mocked. One module-scoped TestClient serves every test below.
 _MCP_HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
@@ -256,7 +247,7 @@ def test_http_integration_valid_token_initializes(http_client):
     response = http_client.post("/mcp", json=_INITIALIZE, headers=headers)
 
     assert response.status_code == 200
-    assert response.headers.get("mcp-session-id")
+    assert response.headers.get("mcp-session-id") is None
     assert "MessageBridge" in response.text
 
 
@@ -284,3 +275,61 @@ def test_token_matches_rejects_malformed_headers(header):
 
 def test_token_matches_never_accepts_empty_token():
     assert server.token_matches("Bearer ", "") is False
+
+
+@pytest.mark.parametrize("path", ["/mcp?x=1", "/mcp#frag"])
+def test_http_refuses_query_or_fragment_path(no_network, monkeypatch, capsys, path):
+    _, uvicorn_run = no_network
+    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+
+    with pytest.raises(SystemExit) as exc:
+        server.run_server(["--transport", "streamable-http", "--path", path])
+
+    assert exc.value.code != 0
+    assert "--path" in capsys.readouterr().err
+    uvicorn_run.assert_not_called()
+
+
+def test_http_ipv6_log_uses_brackets(no_network, monkeypatch, caplog):
+    _, uvicorn_run = no_network
+    monkeypatch.setenv(server.TOKEN_ENV, TOKEN)
+
+    with caplog.at_level(logging.INFO, logger="mac_messages_mcp"):
+        server.run_server(["--transport", "streamable-http", "--host", "::1"])
+
+    uvicorn_run.assert_called_once()
+    assert "http://[::1]:8765/mcp" in caplog.text
+
+
+def test_http_integration_stateless_tools_list_without_handshake(http_client):
+    headers = {**_MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+
+    response = http_client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.headers.get("mcp-session-id") is None
+    assert response.headers["content-type"].startswith("application/json")
+    assert "tool_get_recent_messages" in response.text
+
+
+def test_http_integration_rejects_contact_selector(http_client):
+    headers = {**_MCP_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "tool_get_recent_messages",
+            "arguments": {"contact": "contact:1"},
+        },
+    }
+    with patch("mac_messages_mcp.server.get_recent_messages") as read:
+        response = http_client.post("/mcp", json=body, headers=headers)
+
+    assert response.status_code == 200
+    assert "contact:N selectors are not supported over HTTP" in response.text
+    read.assert_not_called()

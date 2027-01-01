@@ -300,7 +300,7 @@ def test_oversize_image_falls_back_to_path(mock_query):
 @patch("mac_messages_mcp.messages.query_messages_db")
 def test_jpeg_returns_path_and_image(mock_query):
     """Always-path contract: inline image returns path metadata AND inline bytes."""
-    from mcp.server.fastmcp import Image
+    from mcp.server.mcpserver import Image
 
     # One-pixel valid JPEG
     jpeg_bytes = bytes.fromhex(
@@ -366,7 +366,7 @@ def test_heic_inline_conversion_requires_explicit_opt_in(
     tmp_path,
     monkeypatch,
 ):
-    from mcp.server.fastmcp import Image
+    from mcp.server.mcpserver import Image
 
     monkeypatch.setenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", "1")
     attachment = tmp_path / "photo.heic"

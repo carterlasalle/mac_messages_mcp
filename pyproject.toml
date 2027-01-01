@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mac-messages-mcp"
 # Canonical version. A change to this file or manifest.json starts trusted publish.
-version = "1.2.0"
+version = "2.0.0"
 description = "A bridge for interacting with macOS Messages app through MCP"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Carter Lasalle", email = "carterlasalle@gmail.com"}
 ]
@@ -18,7 +18,6 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -26,9 +25,9 @@ classifiers = [
     "Topic :: Communications :: Chat",
 ]
 dependencies = [
-    "mcp[cli]>=1.2.0,<2.0.0", # For FastMCP functionality with CLI support
-    "starlette", # ASGI types for the streamable-http auth middleware
-    "uvicorn", # streamable-http server
+    "mcp[cli]>=2.4.1,<3.0.0", # MCP Python SDK v2 (protocol 2026-07-28)
+    "starlette>=0.40", # ASGI types for the streamable-http auth middleware
+    "uvicorn>=0.30", # streamable-http server
     "thefuzz>=0.20.0",
     "phonenumbers>=8.13.0", # E.164 normalization against the Mac's configured region
     "python-Levenshtein>=0.23.0", # Optional but recommended for performance
@@ -46,11 +45,8 @@ dependencies = [
 [project.optional-dependencies]
 remote = [
     "httpx>=0.27,<1",
-    "mcp>=1.30,<2",
     "pydantic-settings>=2.5,<3",
     "PyJWT[crypto]>=2.15,<3",
-    "starlette>=0.40",
-    "uvicorn>=0.30",
 ]
 dev = [
     "mac-messages-mcp[remote]",
@@ -71,7 +67,7 @@ packages = ["mac_messages_mcp"]
 
 [tool.black]
 line-length = 88
-target-version = ["py310"]
+target-version = ["py311"]
 
 [tool.isort]
 profile = "black"

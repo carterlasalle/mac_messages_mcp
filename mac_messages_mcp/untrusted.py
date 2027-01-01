@@ -20,7 +20,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from mcp.server.fastmcp import Image
+from mcp.server.mcpserver import Image
 
 UNTRUSTED_TAG = "untrusted-mcp-output"
 UNTRUSTED_OPEN = f"<{UNTRUSTED_TAG}>"
@@ -173,7 +173,7 @@ def present_untrusted_output(value: Any) -> Any:
     """Present Messages/Contacts-derived output through the MCP security boundary.
 
     Strings are neutralized, fence-defanged, length-capped, and wrapped in
-    ``<untrusted-mcp-output>``. Lists, tuples, and dicts are walked so FastMCP
+    ``<untrusted-mcp-output>``. Lists, tuples, and dicts are walked so MCPServer
     ``Image`` objects are returned unchanged while accompanying
     filename/MIME/path text is presented.
 

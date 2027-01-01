@@ -5,12 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-## [1.2.0]
+## [2.0.0] - 2027-01-01
 
 ### Added
-- Optional streamable HTTP transport: `mac-messages-mcp --transport streamable-http [--host] [--port 8765] [--path /mcp]`. Local use only: loopback bind, bearer token from `MAC_MESSAGES_MCP_TOKEN` (constant-time compare), Host/Origin checks. Not a production-grade server. Stdio stays the default.
+- MCP Python SDK v2 (`mcp` 2.4.1): serves protocol `2026-07-28` sessionless requests alongside legacy clients. Send and schedule approval use `Resolve` multi-round-trip requests on `2026-07-28` clients and push elicitation on legacy connections.
+- Rolling-window send rate limiting shared by stdio, HTTP, CLI, and scheduled sends. Defaults are 10 sends per rolling minute and 100 per rolling 24 hours; `MAC_MESSAGES_RATE_LIMIT_PER_MINUTE` and `MAC_MESSAGES_RATE_LIMIT_PER_DAY` override them, and `0` disables a window.
+- Optional streamable HTTP transport: `mac-messages-mcp --transport streamable-http [--host] [--port 8765] [--path /mcp]`. Local use only: loopback bind, bearer token from `MAC_MESSAGES_MCP_TOKEN` (constant-time compare), Host/Origin checks, stateless JSON responses. Not a production-grade server. Stdio stays the default.
 - Optional remote MCP with JWT authentication, attachment reads and approval-based text sends.
 - The test suite now fails any test that spawns `osascript` unmocked, so tests cannot drive the real Messages app.
 - Added an agent skill (`.claude/skills/mac-messages/SKILL.md`) that documents when and how to call each MCP tool, plus a README section on installing it for another project or agent.
@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `draft_reply`.
 
 ### Changed
+- Requires Python 3.11 or newer (MCP SDK v2 floor).
+- HTTP transports run stateless (`stateless_http=True`, `json_response=True`). Sends over HTTP require MCP protocol `2026-07-28` for multi-round-trip approval; `contact:N` selectors are refused over HTTP so clients cannot resolve another client's contact choice.
+- Send verification is serialized with a process-wide send lock and correlated by a per-attempt message ROWID baseline; a pending database row is reported as unverified instead of success.
 - Attachment paths are validated and resolved before any part of a message is
   sent, so a bad path cannot leave a partial send behind.
 - Messages.app automation exposes no API for sending tapbacks, message effects,
@@ -59,10 +62,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `send_message` now falls back to the SMS/RCS account when Messages accepts
   an iMessage send and then fails asynchronously (Messages error 22, e.g. a
   phone number not registered with iMessage), instead of reporting failure.
-  Previously the SMS fallback only ran when AppleScript raised an error.
+  The fallback runs at most once per attempt, applies only to phone-like
+  recipients (not digit-bearing emails), keeps the original iMessage error when
+  SMS fails or returns an unknown result, and never reports a pending row as
+  success.
+- Rate limiter reservations release on definitive send failures, malformed or
+  negative limit values warn and fall back to defaults, and the rolling clock
+  uses the sleep-inclusive monotonic clock where available.
+- `--path` rejects query and fragment delimiters, the IPv6 startup URL is
+  bracketed, and the launchd setup script passes tokens through stdin rather
+  than process arguments, fails on empty Keychain reads, and writes the plist
+  with `plistlib` so values are XML-escaped.
 
 ### Security
 - `tool_send_message` and `tool_schedule_message` now always require human approval through MCP elicitation and refuse `confirm=false`; clients without elicitation support are refused instead of sending.
+- `contact:N` contact-selection state is no longer shared across HTTP clients; HTTP callers pass a phone number or email address directly.
+- The launchd setup script no longer exposes the bearer token in `security` or `plutil` process arguments.
 - Outgoing attachments are disabled by default. `MAC_MESSAGES_ATTACHMENT_DIRS` lists allowed directories; paths are checked after `realpath`, and hidden paths, `~/.ssh`, and `~/Library` are always denied. Scheduled jobs re-validate attachments at send time.
 - Added `--read-only` / `MAC_MESSAGES_READ_ONLY=1` server mode that removes send, schedule, and contact-creation tools.
 - In-process PDF, image OCR, and HEIC attachment decoding is disabled by default; set `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` to opt in.

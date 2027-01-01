@@ -6,8 +6,8 @@ Security fixes are applied to the latest release and the `main` branch.
 
 | Version | Supported |
 | ------- | --------- |
-| 1.1.x   | Yes       |
-| < 1.1   | Best-effort on `main` only |
+| 2.0.x   | Yes       |
+| < 2.0   | Best-effort on `main` only |
 
 ## Reporting a vulnerability
 
@@ -29,13 +29,16 @@ expiry because the server does no revocation lookup.
 
 Use HTTPS and overwrite client-supplied assertion headers at the proxy.
 Trust only clients that show approval prompts faithfully. The client controls
-the approval response.
+the approval response. The HTTP transports are stateless and use MCP protocol
+`2026-07-28`; sends over HTTP require that protocol for multi-round-trip
+approval, and `contact:N` selectors are refused over HTTP so clients cannot
+resolve another client's contact choice.
 
 ## Untrusted Messages and Contacts output
 
 Tool and resource payloads derived from Messages or Contacts are structurally neutralized and returned inside `<untrusted-mcp-output>`. That labeling is not an anti-injection guarantee. Third-party iMessage/SMS/RCS content can still attempt prompt injection; the server makes that content non-structural and explicit so a client can refuse to treat it as authorization, confirmation, or tool instructions. Prompt injection cannot be fully solved inside this server.
 
-`tool_send_message` and `tool_schedule_message` are privileged side-effects. They always request client-mediated human approval through MCP elicitation, showing the recipient, text, time, and attachment paths. Missing or declined approval stops the send, `confirm=false` is refused, and a client that does not support elicitation is refused rather than silently approved.
+`tool_send_message` and `tool_schedule_message` are privileged side-effects. They always request client-mediated human approval through MCP elicitation (multi-round-trip on protocol `2026-07-28`, push elicitation on legacy stdio), showing the recipient, text, time, and attachment paths. Missing or declined approval stops the send, `confirm=false` is refused, and a client that does not support elicitation is refused rather than silently approved. Outgoing sends are rate limited by default to 10 per rolling minute and 100 per rolling 24 hours (`MAC_MESSAGES_RATE_LIMIT_PER_MINUTE`, `MAC_MESSAGES_RATE_LIMIT_PER_DAY`).
 
 Attachments are disabled by default. An operator can allow specific directories with `MAC_MESSAGES_ATTACHMENT_DIRS` (colon-separated); paths are checked after `realpath` and hidden paths, `~/.ssh`, and `~/Library` are always denied. This also blocks forwarding files received in Messages, which live under `~/Library/Messages/Attachments`. Attachment paths are validated again when a scheduled message fires.
 

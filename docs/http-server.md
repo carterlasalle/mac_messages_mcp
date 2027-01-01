@@ -8,6 +8,15 @@ server's Python gets macOS privacy access.
 Guards: loopback bind only, bearer token required (`401` otherwise),
 non-loopback `Host`/`Origin` rejected (`421`).
 
+Transport: stateless Streamable HTTP with JSON responses (MCP SDK v2). Clients
+on MCP protocol `2026-07-28` use sessionless requests and multi-round-trip
+approval; sends over HTTP require that protocol so the server can ask the
+human for approval without a session. `contact:N` selectors are refused over
+HTTP because one process serves several clients; pass a phone number or email
+directly. Outgoing sends use the same default rate limit as stdio (10 per
+rolling minute, 100 per rolling 24 hours; `MAC_MESSAGES_RATE_LIMIT_PER_MINUTE`
+and `MAC_MESSAGES_RATE_LIMIT_PER_DAY`, `0` disables a window).
+
 ## Install
 
 ```bash
@@ -78,3 +87,7 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`, under
 - The token stops browsers and other users, not code running as you.
 - Re-check access after Python upgrades; bare binaries can lose the grant.
 - Incoming texts can attempt prompt injection. Gate sends in your client.
+- The setup script passes the Keychain token to `security` and the plist
+  through stdin, not process arguments, and writes the plist with `plistlib`.
+  The loaded launchd job still holds the token in its environment; keep
+  `launchctl print` output private.

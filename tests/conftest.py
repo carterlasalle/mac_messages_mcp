@@ -5,7 +5,19 @@ import subprocess
 
 import pytest
 
+from mac_messages_mcp import messages as messages_module
+
 _REAL_POPEN = subprocess.Popen
+
+
+@pytest.fixture(autouse=True)
+def _reset_send_rate_limiter(monkeypatch):
+    """Give each test a fresh per-process send quota."""
+    monkeypatch.setattr(
+        messages_module,
+        "_send_rate_limiter",
+        messages_module._RateLimiter(per_minute=10, per_day=100),
+    )
 
 
 class _OsascriptBlocked(AssertionError):

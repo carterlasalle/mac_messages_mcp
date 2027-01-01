@@ -26,6 +26,7 @@ Messages.app automation only when the client explicitly calls the send tool.
 > Access. Sending requires a Mac signed into Messages plus permission for the
 > launching app to automate Messages.
 
+For a long-lived local HTTP server, see [local HTTP server](docs/http-server.md).
 For remote clients, see [Streamable HTTP with JWTs](docs/remote.md).
 
 ## How it works
@@ -78,7 +79,7 @@ Confirm that the launcher is available:
 uvx --version
 ```
 
-Python 3.10 or newer is required. `uvx` can provision a compatible Python and
+Python 3.11 or newer is required. `uvx` can provision a compatible Python and
 installs Mac Messages MCP in an isolated environment, so you do not need to
 create a virtual environment first.
 
@@ -238,10 +239,13 @@ Macs.
 
 #### Optional: run over HTTP on this Mac
 
-Experimental: run one long-lived local server that clients reach by URL and
-token, with macOS privacy access granted to that process only. Not
-production-grade; local use only. Setup script, launchd, and client config:
-[docs/http-server.md](docs/http-server.md).
+Experimental: run one long-lived local stateless server that clients reach by
+URL and token, with macOS privacy access granted to that process only. Not
+production-grade; local use only. HTTP uses MCP protocol `2026-07-28`
+stateless JSON responses; sends over HTTP require that protocol for
+multi-round-trip approval, and `contact:N` selectors are refused over HTTP
+(pass a phone number or email directly). Setup script, launchd, and client
+config: [docs/http-server.md](docs/http-server.md).
 
 ### 4. Verify the connection
 
@@ -410,8 +414,10 @@ French one. Set `MAC_MESSAGES_REGION` to an ISO 3166-1 alpha-2 code
 (`MAC_MESSAGES_REGION=GB`) when your numbers belong to a different region than
 your Mac does. Numbers already in E.164 are never reinterpreted.
 
-The server also accepts email addresses, contact names, and `contact:N`
-selections returned after an ambiguous contact search.
+The server also accepts email addresses, contact names, and, on stdio,
+`contact:N` selections returned after an ambiguous contact search. Over HTTP,
+pass the contact's phone number or email directly; `contact:N` selectors are
+refused because one server process serves several clients.
 
 For a group conversation, call `tool_get_chats`, pass its chat ID to
 `tool_send_message`, and set `group_chat=true`. Use the same ID as `chat_id` in
@@ -438,8 +444,14 @@ out.
 ### Sending and attachment policy
 
 - `tool_send_message` and `tool_schedule_message` always ask the human to
-  approve through MCP elicitation. If the client does not support elicitation,
-  nothing is sent or scheduled. `confirm=false` is refused.
+  approve through MCP elicitation (`Resolve` multi-round-trip on protocol
+  `2026-07-28`, push elicitation on legacy stdio). If the client does not
+  support elicitation, nothing is sent or scheduled. `confirm=false` is
+  refused.
+- Outgoing sends are limited by default to 10 per rolling minute and 100 per
+  rolling 24 hours. Set `MAC_MESSAGES_RATE_LIMIT_PER_MINUTE` or
+  `MAC_MESSAGES_RATE_LIMIT_PER_DAY` to change the caps; `0` disables that
+  window.
 - Sending attachments is disabled by default. Set
   `MAC_MESSAGES_ATTACHMENT_DIRS` to a colon-separated list of directories that
   may be attached. Paths are checked after `realpath`, and hidden files or
@@ -456,7 +468,8 @@ Mac Messages MCP is a small Python package with one job per module:
 
 ```text
 mac_messages_mcp/
-  server.py       FastMCP server: tools, prompts, resources, stdio transport
+  server.py       MCPServer (MCP SDK v2): tools, prompts, resources, transports
+  remote.py       Streamable HTTP origin with JWT / gateway-assertion auth
   cli.py          mac-messages-cli terminal interface
   messages.py     chat.db reads and AppleScript sends for Messages.app
   content.py      Best-effort text/PDF attachment content search
@@ -482,10 +495,11 @@ AppleScript into Messages.app. Model-facing payloads pass through
 - The server does not upload, mirror, index, or maintain its own message
   archive.
 - Results are written to the local MCP stdio connection started by your client.
-  The optional HTTP mode is local-only and not production-grade: loopback
-  bind, a required bearer token compared in constant time, and Host/Origin
-  checks. In remote mode, your proxy and client provider can see messages and
-  verification codes.
+  The optional local HTTP mode runs stateless Streamable HTTP with JSON
+  responses and is local-only and not production-grade: loopback bind, a
+  required bearer token compared in constant time, and Host/Origin checks. In
+  remote mode, your proxy and client provider can see messages and verification
+  codes.
 - Messages/Contacts-derived tool and resource output is structurally
   neutralized (embedded newlines and ASCII controls cannot form extra
   transcript lines; invisible, format, and bidi characters are shown as

@@ -4,18 +4,23 @@ import asyncio
 import json
 import time
 from threading import get_ident
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
+import httpx2
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from mcp import ClientSession
+from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver import AcceptedElicitation, DeclinedElicitation
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ElicitResult
 from starlette.testclient import TestClient
 
 from mac_messages_mcp import remote
+from mac_messages_mcp.server import _SendConfirmation
 
 ACCESS = remote.Access(
     issuer="https://team.cloudflareaccess.com",
@@ -157,33 +162,15 @@ def test_remote_tools(sign, attachments):
         assert names == expected
 
 
-def test_send_session_requires_auth_on_every_request(sign, monkeypatch):
+def test_send_mode_requires_auth_on_every_stateless_request(sign, monkeypatch):
     monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
     with http_client(send=True) as http:
-        init = {
-            **LIST,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"},
-            },
-        }
-        response = http.post("/mcp", json=init, headers={HEADER: sign()})
-        session = {"Mcp-Session-Id": response.headers["mcp-session-id"]}
-        assert http.post("/mcp", json=LIST, headers=session).status_code == 403
-        session[HEADER] = sign()
-        http.post(
-            "/mcp",
-            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            headers=session,
-        )
-        response = http.post("/mcp", json=LIST, headers=session)
+        denied = http.post("/mcp", json=LIST)
+        assert denied.status_code == 403
+        response = http.post("/mcp", json=LIST, headers={HEADER: sign()})
         assert response.status_code == 200
-        data = next(
-            line[6:] for line in response.text.splitlines() if line.startswith("data: ")
-        )
-        tools = {t["name"]: t for t in json.loads(data)["result"]["tools"]}
+        assert "mcp-session-id" not in response.headers
+        tools = {t["name"]: t for t in response.json()["result"]["tools"]}
         assert "tool_schedule_message" not in tools
         send = tools["tool_send_message"]
         assert send["annotations"]["idempotentHint"] is True
@@ -209,25 +196,68 @@ def test_send_retry_after_uncertain_delivery(monkeypatch, tmp_path):
         raise TimeoutError("unknown delivery")
 
     monkeypatch.setattr(remote.server, "send_message", dispatch)
-    ctx = AsyncMock()
     key = uuid4()
-    with pytest.raises(ValueError, match="E.164"):
-        asyncio.run(remote.send_text("contact:1", "test", key, ctx))
-    ctx.elicit.assert_not_awaited()
-    ctx.elicit.return_value.action = "decline"
-    args = ("demo@example.org", "hello", key, ctx)
-    asyncio.run(remote.send_text(*args))
+    approval = AcceptedElicitation(data=_SendConfirmation(approve=True))
+    with pytest.raises(ToolError, match="E.164"):
+        asyncio.run(remote.send_text("contact:1", "test", key, approval))
+    declined = asyncio.run(
+        remote.send_text("demo@example.org", "hello", key, DeclinedElicitation())
+    )
+    assert "cancelled" in declined.lower()
     assert not calls
-    ctx.elicit.return_value.action = "accept"
-    ctx.elicit.return_value.data.approve = True
+    args = ("demo@example.org", "hello", key, approval)
     result = asyncio.run(remote.send_text(*args))
     assert "unknown delivery" in result
     assert "Already attempted" in asyncio.run(remote.send_text(*args))
     assert len(calls) == 1
     assert calls[0][0] != loop_thread
     assert calls[0][1:] == args[:2]
-    asyncio.run(remote.send_text(*args[:2], uuid4(), ctx))
+    asyncio.run(remote.send_text(*args[:2], uuid4(), approval))
     assert len(calls) == 2
+
+
+def test_remote_send_approval_round_trip_over_http(sign, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MAC_MESSAGES_READ_ONLY", raising=False)
+    seen = []
+
+    async def answer(_context, params):
+        seen.append(params.message)
+        return ElicitResult(action="accept", content={"approve": True})
+
+    async def exercise():
+        app = remote.build_app(DIRECT, send=True)
+        token = sign(DIRECT)
+        http = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url=URL,
+            headers={
+                **HEADERS,
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        async with app.router.lifespan_context(app), http:
+            transport = streamable_http_client(URL + "/mcp", http_client=http)
+            with patch(
+                "mac_messages_mcp.server.send_message",
+                return_value="SENT",
+            ) as send:
+                async with Client(transport, elicitation_callback=answer) as client:
+                    assert client.protocol_version == "2026-07-28"
+                    result = await client.call_tool(
+                        "tool_send_message",
+                        {
+                            "recipient": "+15551234567",
+                            "message": "hello",
+                            "idempotency_key": str(uuid4()),
+                        },
+                    )
+            assert not result.is_error
+            assert "SENT" in result.content[0].text
+            assert seen and "+15551234567" in seen[0]
+            send.assert_called_once()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 
 
 def test_preflight_does_not_grant_access(client):
@@ -338,8 +368,8 @@ def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
 
     async def exercise():
         app = remote.build_app(access)
-        transport = httpx.ASGITransport(app=app)
-        http = httpx.AsyncClient(transport=transport, base_url=URL)
+        transport = httpx2.ASGITransport(app=app)
+        http = httpx2.AsyncClient(transport=transport, base_url=URL, headers=HEADERS)
         async with app.router.lifespan_context(app), http:
             rejected = await http.post(
                 "/mcp", json=tool_call(tool, hours=2), headers=HEADERS
@@ -348,13 +378,9 @@ def test_authenticated_read_reaches_backend_once(access, sign, monkeypatch):
             read.assert_not_called()
             http.headers.update(auth)
             transport = streamable_http_client(URL + "/mcp", http_client=http)
-            async with (
-                transport as (reader, writer, _),
-                ClientSession(reader, writer) as session,
-            ):
-                await session.initialize()
-                result = await session.call_tool(tool, {"hours": 2})
-            assert not result.isError
+            async with Client(transport) as client:
+                result = await client.call_tool(tool, {"hours": 2})
+            assert not result.is_error
             assert "fixture text" in result.content[0].text
             assert "<untrusted-mcp-output>" in result.content[0].text
 

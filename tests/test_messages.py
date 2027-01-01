@@ -1,20 +1,28 @@
 # Copyright (c) 2023 Carter Lasalle
 """Tests for the messages module."""
 
+import logging
 import os
 import pathlib
 import sqlite3
 import subprocess
 import tempfile
+import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+import mac_messages_mcp.messages as messages_module
 from mac_messages_mcp.messages import (
+    _build_rate_limiter,
     _check_imessage_availability,
     _clean_text,
     _connect_sqlite_readonly,
     _find_chat_by_display_name,
     _find_chat_by_identifier,
     _format_phone_for_messages,
+    _RateLimiter,
+    _read_rate_limit,
     _sanitize_message_body,
     _send_message_to_recipient,
     _verify_send_in_db,
@@ -1307,3 +1315,146 @@ def test_recent_renders_attachment_placeholder(mock_query, *_):
     result = get_recent_messages(hours=24)
     assert "[attachment]" in result
     assert "�" not in result
+
+
+# ---------------------------------------------------------------------------
+# Outgoing send rate limiting
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limiter_allows_and_blocks_per_minute():
+    now = [0.0]
+    limiter = _RateLimiter(2, 100, clock=lambda: now[0])
+
+    token1, error = limiter.reserve()
+    token2, error2 = limiter.reserve()
+
+    assert token1 is not None and error is None
+    assert token2 is not None and error2 is None
+    refused_token, refused = limiter.reserve()
+    assert refused_token is None
+    assert refused is not None
+    assert "2 sends per minute" in refused
+    assert "MAC_MESSAGES_RATE_LIMIT_PER_MINUTE=2" in refused
+    assert "Nothing was sent" in refused
+    assert len(limiter._reservations) == 2
+
+    limiter.release(token1)
+    retry_token, retry_error = limiter.reserve()
+    assert retry_token is not None
+    assert retry_error is None
+
+
+def test_rate_limiter_blocks_per_day_and_expires_window():
+    now = [0.0]
+    limiter = _RateLimiter(0, 2, clock=lambda: now[0])
+
+    assert limiter.reserve()[1] is None
+    assert limiter.reserve()[1] is None
+    refused_token, refused = limiter.reserve()
+    assert refused_token is None
+    assert "2 sends per 24 hours" in refused
+    assert "MAC_MESSAGES_RATE_LIMIT_PER_DAY=2" in refused
+
+    now[0] += 86401
+    fresh_token, fresh_error = limiter.reserve()
+    assert fresh_token is not None
+    assert fresh_error is None
+
+
+def test_rate_limiter_zero_disables_windows():
+    limiter = _RateLimiter(0, 0, clock=lambda: 0.0)
+
+    for _ in range(50):
+        token, error = limiter.reserve()
+        assert token is None
+        assert error is None
+
+
+def test_rate_limiter_release_ignores_unknown_tokens():
+    limiter = _RateLimiter(1, 100, clock=lambda: 0.0)
+    limiter.release(12345)
+    limiter.release(None)
+    assert limiter.reserve()[1] is None
+
+
+def test_rate_limiter_concurrent_reservations_respect_cap():
+    limiter = _RateLimiter(5, 100)
+    successes: list[int] = []
+    failures: list[str] = []
+    guard = threading.Lock()
+
+    def worker() -> None:
+        token, error = limiter.reserve()
+        with guard:
+            if token is not None:
+                successes.append(token)
+            elif error is not None:
+                failures.append(error)
+
+    threads = [threading.Thread(target=worker) for _ in range(25)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(successes) == 5
+    assert len(failures) == 20
+    assert all("rate limit exceeded" in failure for failure in failures)
+
+
+def test_build_rate_limiter_reads_env_vars(monkeypatch):
+    monkeypatch.setenv("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", "0")
+    monkeypatch.setenv("MAC_MESSAGES_RATE_LIMIT_PER_DAY", "50")
+
+    limiter = _build_rate_limiter()
+
+    assert limiter._per_minute == 0
+    assert limiter._per_day == 50
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "-5"])
+def test_malformed_rate_limit_warns_and_uses_default(monkeypatch, caplog, raw):
+    monkeypatch.setenv("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", raw)
+    with caplog.at_level(logging.WARNING, logger="mac_messages_mcp"):
+        assert _read_rate_limit("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", 10) == 10
+    assert "MAC_MESSAGES_RATE_LIMIT_PER_MINUTE" in caplog.text
+
+
+def test_rate_limiter_refuses_before_dispatch(monkeypatch):
+    monkeypatch.setattr(
+        messages_module,
+        "_send_rate_limiter",
+        _RateLimiter(1, 100, clock=lambda: 0.0),
+    )
+    with patch(
+        "mac_messages_mcp.messages._send_message_to_recipient_locked",
+        return_value="Message sent successfully via iMessage to +15551234567",
+    ) as dispatch:
+        first = _send_message_to_recipient("+15551234567", "one")
+        second = _send_message_to_recipient("+15551234567", "two")
+
+    assert "successfully" in first
+    assert "rate limit exceeded" in second
+    assert "Nothing was sent" in second
+    dispatch.assert_called_once()
+
+
+def test_failed_send_releases_rate_limit_reservation(monkeypatch):
+    monkeypatch.setattr(
+        messages_module,
+        "_send_rate_limiter",
+        _RateLimiter(1, 100, clock=lambda: 0.0),
+    )
+    with patch(
+        "mac_messages_mcp.messages._send_message_to_recipient_locked",
+        side_effect=[
+            "Error: temporary failure",
+            "Message sent successfully via iMessage to +15551234567",
+        ],
+    ):
+        first = _send_message_to_recipient("+15551234567", "one")
+        second = _send_message_to_recipient("+15551234567", "two")
+
+    assert first == "Error: temporary failure"
+    assert "successfully" in second

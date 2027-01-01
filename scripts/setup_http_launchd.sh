@@ -27,6 +27,10 @@ for arg in "$@"; do
 done
 
 command -v uv >/dev/null || { echo "uv not found; install uv first" >&2; exit 1; }
+command -v expect >/dev/null || {
+  echo "expect not found; cannot store the token without exposing it in process arguments" >&2
+  exit 1
+}
 
 # 1. Standalone interpreter. Homebrew/framework builds re-exec a shared Python.app,
 #    which would receive the macOS privacy grant instead of this server.
@@ -41,51 +45,80 @@ uv pip install --python "$VENV/bin/python" --upgrade "$SOURCE"
 
 # 3. Token in the login Keychain. Reused unless --rotate-token.
 if [[ "$ROTATE" == 1 ]] || ! security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
-  security add-generic-password -U -a "$USER" -s "$KEYCHAIN_SERVICE" \
-    -w "$("$VENV/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  TOKEN="$("$BASE_PY" -c 'import secrets; print(secrets.token_hex(32))')"
+  # Feed the generated token to security's interactive prompt through expect
+  # stdin so it never appears in a process argument list.
+  expect <<EOF
+set timeout 15
+spawn security add-generic-password -U -a {$USER} -s {$KEYCHAIN_SERVICE} -w
+expect {
+  -re "(?i)password data for new item:" { send -- {$TOKEN}\r; exp_continue }
+  -re "(?i)retype password for new item:" { send -- {$TOKEN}\r; exp_continue }
+  eof
+}
+EOF
+  unset TOKEN
+  if ! security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
+    echo "failed to store token in Keychain service '$KEYCHAIN_SERVICE'" >&2
+    exit 1
+  fi
   echo "token: stored in Keychain service '$KEYCHAIN_SERVICE'"
 else
   echo "token: reusing Keychain service '$KEYCHAIN_SERVICE'"
 fi
 
-# 4. launchd plist, owner-only. The token is injected without echoing it.
+# 4. launchd plist, owner-only, written with plistlib so values are escaped.
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
 umask 077
-cat >"$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>$LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$VENV/bin/python</string>
-    <string>-m</string>
-    <string>mac_messages_mcp.server</string>
-    <string>--transport</string>
-    <string>streamable-http</string>
-    <string>--port</string>
-    <string>$PORT</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>MAC_MESSAGES_MCP_TOKEN</key>
-    <string>PLACEHOLDER</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardErrorPath</key>
-  <string>$LOG</string>
-</dict>
-</plist>
-EOF
-plutil -replace EnvironmentVariables.MAC_MESSAGES_MCP_TOKEN -string \
-  "$(security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" -w)" "$PLIST"
+"$VENV/bin/python" - "$PLIST" "$LABEL" "$VENV/bin/python" "$PORT" "$LOG" <<'PY'
+import plistlib
+import sys
+
+plist_path, label, python_path, port, log_path = sys.argv[1:]
+data = {
+    "Label": label,
+    "ProgramArguments": [
+        python_path,
+        "-m",
+        "mac_messages_mcp.server",
+        "--transport",
+        "streamable-http",
+        "--port",
+        port,
+    ],
+    "EnvironmentVariables": {"MAC_MESSAGES_MCP_TOKEN": "PLACEHOLDER"},
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "StandardErrorPath": log_path,
+}
+with open(plist_path, "wb") as fh:
+    plistlib.dump(data, fh, fmt=plistlib.FMT_XML)
+PY
+TOKEN="$(security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" -w)" || {
+  echo "failed to read token from Keychain service '$KEYCHAIN_SERVICE'" >&2
+  exit 1
+}
+if [[ -z "$TOKEN" ]]; then
+  echo "token in Keychain service '$KEYCHAIN_SERVICE' is empty" >&2
+  exit 1
+fi
+printf '%s\n' "$TOKEN" | "$VENV/bin/python" -c '
+import plistlib
+import sys
+
+token = sys.stdin.read().strip()
+if not token:
+    raise SystemExit("token from Keychain is empty")
+path = sys.argv[1]
+with open(path, "rb") as fh:
+    data = plistlib.load(fh)
+data["EnvironmentVariables"]["MAC_MESSAGES_MCP_TOKEN"] = token
+with open(path, "wb") as fh:
+    plistlib.dump(data, fh, fmt=plistlib.FMT_XML)
+' "$PLIST"
+unset TOKEN
 chmod 600 "$PLIST"
-plutil -lint "$PLIST" >/dev/null
+"$VENV/bin/python" -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$PLIST"
 
 # 5. (Re)load the agent.
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true

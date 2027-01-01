@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import Image
+from mcp.server.mcpserver import Image
 from thefuzz import fuzz
 
 from .phone import (
@@ -150,9 +150,7 @@ class _RateLimiter:
         self._per_day = per_day
         self._clock = clock or _rate_limit_clock
         self._lock = threading.Lock()
-        self._reservations: collections.deque[tuple[float, int]] = (
-            collections.deque()
-        )
+        self._reservations: collections.deque[tuple[float, int]] = collections.deque()
         self._next_token = 0
 
     def reserve(self) -> tuple[int | None, str | None]:
@@ -162,8 +160,8 @@ class _RateLimiter:
         Refused calls do not consume quota. Callers release the token with
         release(token) when a send definitely did not leave the machine.
         """
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             if self._per_day == 0 and self._per_minute == 0:
                 return None, None
             cutoff_day = now - 86400
@@ -225,6 +223,7 @@ def _build_rate_limiter() -> _RateLimiter:
 
 
 _send_rate_limiter: _RateLimiter = _build_rate_limiter()
+_send_lock = threading.Lock()
 
 
 def _connect_sqlite_readonly(path: str) -> sqlite3.Connection:
@@ -1250,6 +1249,7 @@ def _verify_send_in_db(
     sent_after_unix: float,
     message_text: str | None = None,
     timeout_s: float = 6.0,
+    since_rowid: int | None = None,
 ) -> dict[str, Any] | None:
     """Poll the Messages database for this call's outbound message.
 
@@ -1273,6 +1273,10 @@ def _verify_send_in_db(
     re-encoded the text, or the row only has an attachment), we fall back to
     the plain latest-row behavior rather than reporting a false negative.
 
+    When ``since_rowid`` is given, only rows created after that ROWID are
+    considered, so a delayed row from an earlier attempt (for example a prior
+    iMessage error before an SMS retry) cannot be mistaken for this send.
+
     Returns the row (guid, error, is_sent, is_delivered, service), or None
     if no row could be read before the timeout (e.g. no Full Disk Access).
     """
@@ -1282,6 +1286,7 @@ def _verify_send_in_db(
         placeholders = ", ".join("?" for _ in handles)
         # m.error is aliased to send_error so a real row can't be mistaken
         # for query_messages_db's {"error": ...} failure dict.
+        rowid_filter = " AND m.ROWID > ?" if since_rowid is not None else ""
         query = f"""
             SELECT m.guid, m.error AS send_error, m.is_sent, m.is_delivered,
                    m.service, m.text, m.attributedBody
@@ -1289,11 +1294,14 @@ def _verify_send_in_db(
             JOIN handle h ON m.handle_id = h.ROWID
             WHERE m.is_from_me = 1
               AND h.id IN ({placeholders})
-              AND m.date >= ?
+              AND m.date >= ?{rowid_filter}
             ORDER BY m.date DESC
             LIMIT 10
         """
-        results = query_messages_db(query, (*tuple(handles), apple_ns))
+        params: list[Any] = [*handles, apple_ns]
+        if since_rowid is not None:
+            params.append(since_rowid)
+        results = query_messages_db(query, tuple(params))
         if results and "guid" in results[0]:
             return results
         return []
@@ -1334,13 +1342,21 @@ def _report_send_outcome(
     service: str,
     sent_after_unix: float,
     message_text: str | None = None,
+    *,
+    since_rowid: int | None = None,
 ) -> str:
     """Render the database verification result as the string returned to the caller.
 
-    Never claims success for a message the database says failed.
+    Never claims success for a message the database says failed or has not
+    marked as sent yet.
     """
     display_name = neutralize_untrusted_text(display_name)
-    row = _verify_send_in_db(recipient, sent_after_unix, message_text)
+    row = _verify_send_in_db(
+        recipient,
+        sent_after_unix,
+        message_text,
+        since_rowid=since_rowid,
+    )
     if row is None:
         # Could not read the database (or the row never appeared); report
         # honestly instead of claiming success.
@@ -1355,8 +1371,65 @@ def _report_send_outcome(
             f"(Messages error code {row['send_error']}, service {actual_service}). "
             f"The recipient may not be reachable via {actual_service}."
         )
+    if not row.get("is_sent"):
+        return (
+            f"Message to {display_name} was handed to Messages.app via "
+            f"{actual_service}, but delivery could not be verified in the "
+            "Messages database."
+        )
     status = "delivered" if row.get("is_delivered") else "sent"
     return f"Message {status} successfully via {actual_service} to {display_name}"
+
+
+def _latest_outbound_rowid() -> int | None:
+    """Return the highest outbound message ROWID, or None when unreadable."""
+    rows = query_messages_db(
+        "SELECT MAX(ROWID) AS max_rowid FROM message WHERE is_from_me = 1",
+        (),
+    )
+    if rows and "max_rowid" in rows[0]:
+        value = rows[0]["max_rowid"]
+        try:
+            return int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _sms_fallback_allowed(recipient: str) -> bool:
+    """Only phone-like recipients may retry over SMS/RCS; emails stay as-is."""
+    return not is_email_handle(recipient) and any(ch.isdigit() for ch in recipient)
+
+
+def _is_successful_send_result(result: str) -> bool:
+    return result.startswith(
+        ("Message sent successfully via ", "Message delivered successfully via ")
+    )
+
+
+def _report_imessage_with_sms_fallback(
+    recipient: str,
+    display_name: str,
+    sent_after_unix: float,
+    message: str,
+    contact_name: str | None,
+    *,
+    since_rowid: int | None,
+) -> str:
+    """Verify an iMessage attempt and retry once over SMS after an async error."""
+    outcome = _report_send_outcome(
+        recipient,
+        display_name,
+        "iMessage",
+        sent_after_unix,
+        message,
+        since_rowid=since_rowid,
+    )
+    if outcome.startswith("Error:") and _sms_fallback_allowed(recipient):
+        sms_outcome = _send_message_sms(recipient, message, contact_name)
+        if _is_successful_send_result(sms_outcome):
+            return sms_outcome
+    return outcome
 
 
 def _write_message_file(message: str) -> str:
@@ -1400,6 +1473,7 @@ def _send_via_temp_file(
             f'"{safe_file_path}") as «class utf8») to chat id "{safe_recipient}"'
         )
 
+    baseline = None if group_chat else _latest_outbound_rowid()
     sent_at = time.time()
 
     # Run the AppleScript
@@ -1422,12 +1496,13 @@ def _send_via_temp_file(
     if group_chat:
         # Group chat ids can't be verified against a single handle
         return f"Message sent successfully to {display_name}"
-    return _report_send_outcome(
+    return _report_imessage_with_sms_fallback(
         recipient,
         display_name,
-        "iMessage",
         sent_at,
         message,
+        contact_name,
+        since_rowid=baseline,
     )
 
 
@@ -1550,11 +1625,38 @@ def _send_message_to_recipient(
             "Error: attachments can only be sent to an individual recipient; "
             "Messages automation cannot attach files to a group chat."
         )
-
     token, limit_error = _send_rate_limiter.reserve()
     if limit_error:
         return limit_error
+    try:
+        with _send_lock:
+            result = _send_message_to_recipient_locked(
+                recipient,
+                message,
+                contact_name,
+                group_chat=group_chat,
+                attachment_paths=attachment_paths,
+            )
+    except BaseException:
+        _send_rate_limiter.release(token)
+        raise
+    if (
+        result.startswith("Error:")
+        and "submitted (delivery not verified)" not in result
+    ):
+        _send_rate_limiter.release(token)
+    return result
 
+
+def _send_message_to_recipient_locked(
+    recipient: str,
+    message: str,
+    contact_name: str | None = None,
+    *,
+    group_chat: bool = False,
+    attachment_paths: Sequence[str] = (),
+) -> str:
+    """Send one message while holding the send lock and quota reservation."""
     attachment_notes: list[str] = []
     attachment_failures = 0
     for path in attachment_paths:
@@ -1606,20 +1708,6 @@ def _send_message_to_recipient(
             with suppress(OSError):
                 Path(file_path).unlink()
 
-    # Messages can accept an iMessage handoff and then fail asynchronously
-    # (e.g. error 22 for a number with no iMessage registration). In that case
-    # retry through the SMS/RCS account before reporting a failure.
-    if (
-        not group_chat
-        and result.startswith("Error:")
-        and any(ch.isdigit() for ch in recipient)
-    ):
-        sms_result = _send_message_sms(recipient, message, contact_name)
-        if not sms_result.startswith("Error:"):
-            result = sms_result
-
-    if token is not None and result.startswith("Error:"):
-        _send_rate_limiter.release(token)
     if attachment_notes:
         result += " Attachments: " + "; ".join(attachment_notes)
     return result
@@ -2733,6 +2821,7 @@ def _send_message_sms(
     end tell
     """
 
+    baseline = _latest_outbound_rowid()
     try:
         sent_at = time.time()
         result = run_applescript(script)
@@ -2748,6 +2837,7 @@ def _send_message_sms(
             "SMS",
             sent_at,
             message,
+            since_rowid=baseline,
         )
     return f"Unknown SMS result: {result}"
 
@@ -2877,6 +2967,7 @@ def _send_message_direct(
         end try
     end tell
     """
+    baseline = _latest_outbound_rowid()
     try:
         sent_at = time.time()
         result = run_applescript(script)
@@ -2889,18 +2980,14 @@ def _send_message_direct(
         return f"Error sending message: {result[6:]}"
     status = result.strip()
     if status in {"success:iMessage", "success"}:
-        outcome = _report_send_outcome(
+        return _report_imessage_with_sms_fallback(
             recipient,
             display_name,
-            "iMessage",
             sent_at,
             message,
+            contact_name,
+            since_rowid=baseline,
         )
-        if outcome.startswith("Error:") and any(ch.isdigit() for ch in recipient):
-            sms_result = _send_message_sms(recipient, message, contact_name)
-            if not sms_result.startswith("Error:"):
-                return sms_result
-        return outcome
     if status == "success:SMS":
         return _report_send_outcome(
             recipient,
@@ -2908,6 +2995,7 @@ def _send_message_direct(
             "SMS",
             sent_at,
             message,
+            since_rowid=baseline,
         )
     return f"Unknown result: {result}"
 

@@ -11,11 +11,18 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Annotated
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import (
+    Context,
+    Elicit,
+    ElicitationResult,
+    MCPServer,
+    Resolve,
+)
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from mac_messages_mcp._version import __version__
 from mac_messages_mcp.content import search_attachment_contents
 from mac_messages_mcp.messages import (
     READ_ONLY_ENV,
@@ -56,8 +63,9 @@ logging.basicConfig(
 logger = logging.getLogger("mac_messages_mcp")
 
 # Initialize the MCP server
-mcp = FastMCP(
+mcp = MCPServer(
     "MessageBridge",
+    version=__version__,
     instructions=(
         "A bridge for interacting with the macOS Messages app. "
         + UNTRUSTED_OUTPUT_POLICY
@@ -70,6 +78,137 @@ class _SendConfirmation(BaseModel):
 
     approve: bool = Field(
         description="True to send the message or attachments, false to cancel.",
+    )
+
+
+def _http_contact_selector_error(
+    ctx: Context | None,
+    *values: str | None,
+) -> str | None:
+    """Refuse contact:N selectors over HTTP, where one process serves many clients."""
+    if ctx is None or ctx.headers is None:
+        return None
+    for value in values:
+        if value is not None and str(value).strip().lower().startswith("contact:"):
+            return (
+                "Error: contact:N selectors are not supported over HTTP because "
+                "clients share one server process; pass the contact's phone "
+                "number or email address directly."
+            )
+    return None
+
+
+def _parse_send_at(send_at: str) -> datetime | None:
+    """Parse an ISO 8601 send time, treating a missing offset as local time."""
+    normalized = send_at.strip()
+    if normalized[-1:] in {"Z", "z"}:
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.astimezone()
+    return when
+
+
+def _attachment_summary(resolved_attachments: list[str]) -> str:
+    return "\n".join(resolved_attachments) if resolved_attachments else "None"
+
+
+def _send_approval_prompt(
+    recipient: str,
+    message: str,
+    group_chat: bool,
+    resolved_attachments: list[str],
+) -> str:
+    return (
+        f"{'Group' if group_chat else 'Direct'} send to {recipient}:\n\n"
+        f"{message}\n\nAttachments (local to the Mac):\n"
+        + _attachment_summary(resolved_attachments)
+    )
+
+
+def _schedule_approval_prompt(
+    recipient: str,
+    message: str,
+    deliver_at: datetime,
+    group_chat: bool,
+    resolved_attachments: list[str],
+) -> str:
+    return (
+        f"Schedule {'group' if group_chat else 'direct'} send to "
+        f"{recipient} at {deliver_at.strftime('%Y-%m-%d %H:%M:%S %Z')}:\n\n"
+        f"{message}\n\nAttachments (local to the Mac):\n"
+        + _attachment_summary(resolved_attachments)
+    )
+
+
+async def _resolve_send_approval(
+    recipient: str,
+    message: str,
+    group_chat: bool = False,
+    attachment_paths: list[str] | None = None,
+    confirm: bool = True,
+    ctx: Context | None = None,
+) -> _SendConfirmation | Elicit[_SendConfirmation]:
+    """Ask the user to approve one send, on both legacy and 2026-07-28 clients."""
+    if is_read_only() or not confirm:
+        return _SendConfirmation(approve=False)
+    if _http_contact_selector_error(ctx, recipient) is not None:
+        return _SendConfirmation(approve=False)
+    resolved_attachments, attachment_error = _prepare_attachment_paths(
+        attachment_paths,
+    )
+    if attachment_error is not None:
+        return _SendConfirmation(approve=False)
+    if not message.strip() and not resolved_attachments:
+        return _SendConfirmation(approve=False)
+    return Elicit(
+        _send_approval_prompt(
+            recipient,
+            message,
+            group_chat,
+            resolved_attachments,
+        ),
+        _SendConfirmation,
+    )
+
+
+async def _resolve_schedule_approval(
+    recipient: str,
+    message: str,
+    send_at: str,
+    group_chat: bool = False,
+    attachment_paths: list[str] | None = None,
+    confirm: bool = True,
+    ctx: Context | None = None,
+) -> _SendConfirmation | Elicit[_SendConfirmation]:
+    """Ask the user to approve one scheduled send before it is queued."""
+    if is_read_only() or not confirm:
+        return _SendConfirmation(approve=False)
+    if _http_contact_selector_error(ctx, recipient) is not None:
+        return _SendConfirmation(approve=False)
+    when = _parse_send_at(send_at)
+    if when is None:
+        return _SendConfirmation(approve=False)
+    resolved_attachments, attachment_error = _prepare_attachment_paths(
+        attachment_paths,
+    )
+    if attachment_error is not None:
+        return _SendConfirmation(approve=False)
+    if not message.strip() and not resolved_attachments:
+        return _SendConfirmation(approve=False)
+    deliver_at = datetime.fromtimestamp(when.timestamp()).astimezone()
+    return Elicit(
+        _schedule_approval_prompt(
+            recipient,
+            message,
+            deliver_at,
+            group_chat,
+            resolved_attachments,
+        ),
+        _SendConfirmation,
     )
 
 
@@ -192,6 +331,7 @@ def tool_get_recent_messages(
             ge=0,
         ),
     ] = None,
+    ctx: Context = None,
 ) -> str:
     """Read recent macOS Messages as a plain-text summary.
 
@@ -206,6 +346,9 @@ def tool_get_recent_messages(
     searching for specific text, and tool_get_chats when you only need group chat
     IDs.
     """
+    selector_error = _http_contact_selector_error(ctx, contact)
+    if selector_error is not None:
+        return selector_error
     logger.info(
         "Getting recent messages: hours=%s, contact=%s, chat_id=%s, limit=%s, "
         "offset=%s, start=%s, end=%s, unread_only=%s, since_rowid=%s",
@@ -262,6 +405,10 @@ async def tool_send_message(
             ),
         ),
     ],
+    approval: Annotated[
+        ElicitationResult[_SendConfirmation],
+        Resolve(_resolve_send_approval),
+    ],
     *,
     group_chat: Annotated[
         bool,
@@ -312,10 +459,13 @@ async def tool_send_message(
     conversations. Use tool_find_contact first when a name is ambiguous, and
     tool_check_imessage_availability when delivery capability is uncertain.
     """
+    selector_error = _http_contact_selector_error(ctx, recipient)
+    if selector_error is not None:
+        return selector_error
     return await _send_with_approval(
         recipient,
         message,
-        ctx,
+        approval,
         send_message,
         group_chat=group_chat,
         attachment_paths=attachment_paths,
@@ -326,7 +476,7 @@ async def tool_send_message(
 async def _send_with_approval(
     recipient: str,
     message: str,
-    ctx: Context | None,
+    approval: ElicitationResult[_SendConfirmation] | None,
     dispatch: Callable[..., str],
     *,
     group_chat: bool = False,
@@ -353,25 +503,10 @@ async def _send_with_approval(
         confirm,
     )
 
-    if ctx is None:
+    if approval is None:
         return (
-            "Error: confirmation is required but no MCP request context is "
-            "available to ask the user. Nothing was sent."
-        )
-    try:
-        approval = await ctx.elicit(
-            message=(
-                f"{'Group' if group_chat else 'Direct'} send to {recipient}:\n\n"
-                f"{message}\n\nAttachments (local to the Mac):\n"
-                + ("\n".join(resolved_attachments) if resolved_attachments else "None")
-            ),
-            schema=_SendConfirmation,
-        )
-    except Exception as e:
-        logger.exception("Error eliciting send confirmation")
-        return (
-            "Error: this MCP client could not ask the user to confirm "
-            f"({e!s}); nothing was sent."
+            "Error: this MCP client could not ask the user to confirm; "
+            "nothing was sent."
         )
     action = getattr(approval, "action", None)
     data = getattr(approval, "data", None)
@@ -401,6 +536,8 @@ def tool_find_contact(
             description="Contact name or partial name to fuzzy-match in AddressBook.",
         ),
     ],
+    *,
+    ctx: Context = None,
 ) -> str:
     """Find AddressBook contacts by fuzzy name matching.
 
@@ -429,9 +566,9 @@ def tool_find_contact(
             f"Found contact: {contact['name']} ({contact['phone']}) "
             f"with confidence {contact['score']:.2f}"
         )
-    # Populate the shared contact:N store so the printed selectors resolve
-    # in tool_send_message and tool_get_recent_messages.
-    set_recent_contact_matches(matches)
+    if ctx is None or ctx.headers is None:
+        # Populate the contact:N store for single-client stdio sessions.
+        set_recent_contact_matches(matches)
     result = [f"Found {len(matches)} contacts matching '{name}':"]
     for i, contact in enumerate(matches[:10]):  # Limit to top 10
         result.append(
@@ -441,6 +578,12 @@ def tool_find_contact(
 
     if len(matches) > 10:
         result.append(f"...and {len(matches) - 10} more.")
+
+    if ctx is not None and ctx.headers is not None:
+        result.append(
+            "HTTP clients: pass the phone number or email address directly; "
+            "contact:N selectors are not shared between clients."
+        )
 
     return "\n".join(result)
 
@@ -677,6 +820,7 @@ def tool_fuzzy_search_messages(
             le=1000,
         ),
     ] = 100,
+    ctx: Context = None,
 ) -> str:
     """Fuzzy-search local message text within a time window.
 
@@ -688,6 +832,9 @@ def tool_fuzzy_search_messages(
     tool_get_recent_messages for unfiltered chronological context and
     tool_find_contact for contact lookup.
     """
+    selector_error = _http_contact_selector_error(ctx, contact)
+    if selector_error is not None:
+        return selector_error
     if not 0.0 <= threshold <= 1.0:
         return "Error: Threshold must be between 0.0 and 1.0."
     if hours < 0:
@@ -748,6 +895,7 @@ def tool_search_attachments(
             ge=1,
         ),
     ] = 50,
+    ctx: Context = None,
 ) -> str:
     """Search message attachments by date range, contact, and MIME type.
 
@@ -759,6 +907,9 @@ def tool_search_attachments(
     tool_fuzzy_search_messages when searching message text instead of attachment
     metadata.
     """
+    selector_error = _http_contact_selector_error(ctx, contact)
+    if selector_error is not None:
+        return selector_error
     logger.info(
         "Searching attachments: start=%s end=%s contact=%s mime=%s limit=%s",
         start_date,
@@ -883,6 +1034,7 @@ def tool_wait_for_new_messages(
         str | None,
         Field(description="Optional thread filter, as in tool_get_recent_messages."),
     ] = None,
+    ctx: Context = None,
 ) -> str:
     """Block until a newer message exists, or the timeout expires.
 
@@ -892,6 +1044,9 @@ def tool_wait_for_new_messages(
     <untrusted-mcp-output>. Use tool_list_conversations with unread_only=true
     when you do not need to wait for new arrivals.
     """
+    selector_error = _http_contact_selector_error(ctx, contact)
+    if selector_error is not None:
+        return selector_error
     logger.info(
         "Waiting for new messages: since_rowid=%s timeout_seconds=%s",
         since_rowid,
@@ -943,6 +1098,7 @@ def tool_search_attachment_contents(
         int,
         Field(description="Maximum bytes read from each attachment.", ge=1),
     ] = 2_000_000,
+    ctx: Context = None,
 ) -> str:
     """Search the contents of message attachments, not just their metadata.
 
@@ -954,6 +1110,9 @@ def tool_search_attachment_contents(
     <untrusted-mcp-output>. Use tool_search_attachments when metadata matching is
     enough, or tool_get_attachment to fetch one file.
     """
+    selector_error = _http_contact_selector_error(ctx, contact)
+    if selector_error is not None:
+        return selector_error
     logger.info("Searching attachment contents: query=%r limit=%s", query, limit)
     try:
         return search_attachment_contents(
@@ -1027,6 +1186,10 @@ async def tool_schedule_message(
             ),
         ),
     ],
+    approval: Annotated[
+        ElicitationResult[_SendConfirmation],
+        Resolve(_resolve_schedule_approval),
+    ],
     *,
     group_chat: Annotated[
         bool,
@@ -1060,20 +1223,17 @@ async def tool_schedule_message(
     """
     if is_read_only():
         return "Error: server is read-only; scheduling messages is disabled."
+    selector_error = _http_contact_selector_error(ctx, recipient)
+    if selector_error is not None:
+        return selector_error
     if not confirm:
         return (
             "Error: unconfirmed scheduled sends are disabled; scheduling requires "
             "human approval through MCP elicitation. Nothing was scheduled."
         )
-    normalized = send_at.strip()
-    if normalized[-1:] in {"Z", "z"}:
-        normalized = normalized[:-1] + "+00:00"
-    try:
-        when = datetime.fromisoformat(normalized)
-    except ValueError:
+    when = _parse_send_at(send_at)
+    if when is None:
         return f"Error: send_at must be an ISO 8601 timestamp, got '{send_at}'."
-    if when.tzinfo is None:
-        when = when.astimezone()
     resolved_attachments, attachment_error = _prepare_attachment_paths(
         attachment_paths,
     )
@@ -1081,27 +1241,11 @@ async def tool_schedule_message(
         return attachment_error
     if not message.strip() and not resolved_attachments:
         return "Error scheduling message: message or at least one attachment path is required"
-    if ctx is None:
-        return (
-            "Error: confirmation is required but no MCP request context is "
-            "available to ask the user. Nothing was scheduled."
-        )
     deliver_at = datetime.fromtimestamp(when.timestamp()).astimezone()
-    try:
-        approval = await ctx.elicit(
-            message=(
-                f"Schedule {'group' if group_chat else 'direct'} send to "
-                f"{recipient} at {deliver_at.strftime('%Y-%m-%d %H:%M:%S %Z')}:\n\n"
-                f"{message}\n\nAttachments (local to the Mac):\n"
-                + ("\n".join(resolved_attachments) if resolved_attachments else "None")
-            ),
-            schema=_SendConfirmation,
-        )
-    except Exception as e:
-        logger.exception("Error eliciting schedule confirmation")
+    if approval is None:
         return (
-            "Error: this MCP client could not ask the user to confirm "
-            f"({e!s}); nothing was scheduled."
+            "Error: this MCP client could not ask the user to confirm; "
+            "nothing was scheduled."
         )
     action = getattr(approval, "action", None)
     data = getattr(approval, "data", None)
@@ -1229,7 +1373,7 @@ if is_read_only():
 
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_HTTP_PATH = "/mcp"
-TOKEN_ENV = "MAC_MESSAGES_MCP_TOKEN"
+TOKEN_ENV = "MAC_MESSAGES_MCP_TOKEN"  # nosec B105 - env var name, not a secret
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _LOOPBACK_ALLOWED_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 _LOOPBACK_ALLOWED_ORIGINS = [
@@ -1285,16 +1429,21 @@ class BearerAuthMiddleware:
         await send({"type": "http.response.body", "body": b"Unauthorized\n"})
 
 
-def build_http_app(token: str) -> ASGIApp:
+def build_http_app(token: str, *, path: str = DEFAULT_HTTP_PATH) -> ASGIApp:
     """Return the streamable HTTP app behind bearer auth and Host/Origin checks."""
     if not token:
         raise ValueError("bearer token must be non-empty")
-    mcp.settings.transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=list(_LOOPBACK_ALLOWED_HOSTS),
-        allowed_origins=list(_LOOPBACK_ALLOWED_ORIGINS),
+    app = mcp.streamable_http_app(
+        streamable_http_path=path,
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(_LOOPBACK_ALLOWED_HOSTS),
+            allowed_origins=list(_LOOPBACK_ALLOWED_ORIGINS),
+        ),
     )
-    return BearerAuthMiddleware(mcp.streamable_http_app(), token)
+    return BearerAuthMiddleware(app, token)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1360,8 +1509,10 @@ def run_server(argv: Sequence[str] | None = None) -> None:
         )
     if not 1 <= args.port <= 65535:
         parser.error(f"--port {args.port} must be between 1 and 65535.")
-    if not args.path.startswith("/"):
-        parser.error(f"--path {args.path!r} must start with '/'.")
+    if not args.path.startswith("/") or "?" in args.path or "#" in args.path:
+        parser.error(
+            f"--path {args.path!r} must be a URL path without a query or fragment."
+        )
     token = os.environ.get(TOKEN_ENV, "").strip()
     if not token:
         parser.error(f"streamable-http requires a non-empty {TOKEN_ENV} bearer token.")
@@ -1369,17 +1520,16 @@ def run_server(argv: Sequence[str] | None = None) -> None:
     bind_host = "127.0.0.1" if args.host == "localhost" else args.host
 
     import uvicorn
+
     try:
-        mcp.settings.host = bind_host
-        mcp.settings.port = args.port
-        mcp.settings.streamable_http_path = args.path
-        app = build_http_app(token)
+        app = build_http_app(token, path=args.path)
         logger.warning(
             "streamable-http is local-only and not a production-grade server."
         )
+        display_host = f"[{bind_host}]" if ":" in bind_host else bind_host
         logger.info(
             "Starting Mac Messages MCP server on http://%s:%d%s",
-            bind_host,
+            display_host,
             args.port,
             args.path,
         )
