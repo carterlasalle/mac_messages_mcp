@@ -1,6 +1,7 @@
 # Copyright (c) 2023 Carter Lasalle
 """Core functionality for interacting with macOS Messages app."""
 
+import collections
 import difflib
 import io
 import logging
@@ -11,8 +12,9 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -121,6 +123,108 @@ _FULL_DISK_ACCESS_HINT = (
     "APPLICATION(CURSOR, TERMINAL, CLAUDE, ETC.) AND RESTART THE "
     "APPLICATION. DO NOT RETRY UNTIL NEXT MESSAGE."
 )
+
+
+def _rate_limit_clock() -> float:
+    """Return a monotonic clock that includes time spent asleep."""
+    raw = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+    if raw is not None and hasattr(time, "clock_gettime"):
+        return time.clock_gettime(raw)
+    return time.monotonic()
+
+
+class _RateLimiter:
+    """Thread-safe rolling-window limiter for outgoing sends.
+
+    Tracks send reservations and enforces independent per-minute and per-day
+    windows. A limit of 0 disables that window.
+    """
+
+    def __init__(
+        self,
+        per_minute: int,
+        per_day: int,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._per_minute = per_minute
+        self._per_day = per_day
+        self._clock = clock or _rate_limit_clock
+        self._lock = threading.Lock()
+        self._reservations: collections.deque[tuple[float, int]] = (
+            collections.deque()
+        )
+        self._next_token = 0
+
+    def reserve(self) -> tuple[int | None, str | None]:
+        """Reserve a send slot, or return an error when a window is full.
+
+        Returns (token, None) on success and (None, error) when refused.
+        Refused calls do not consume quota. Callers release the token with
+        release(token) when a send definitely did not leave the machine.
+        """
+        now = self._clock()
+        with self._lock:
+            if self._per_day == 0 and self._per_minute == 0:
+                return None, None
+            cutoff_day = now - 86400
+            while self._reservations and self._reservations[0][0] < cutoff_day:
+                self._reservations.popleft()
+            if self._per_day > 0 and len(self._reservations) >= self._per_day:
+                return None, (
+                    "Error: rate limit exceeded: "
+                    f"{self._per_day} sends per 24 hours "
+                    f"(MAC_MESSAGES_RATE_LIMIT_PER_DAY={self._per_day}). "
+                    "Nothing was sent."
+                )
+            if self._per_minute > 0:
+                cutoff_minute = now - 60
+                recent = sum(1 for ts, _ in self._reservations if ts >= cutoff_minute)
+                if recent >= self._per_minute:
+                    return None, (
+                        "Error: rate limit exceeded: "
+                        f"{self._per_minute} sends per minute "
+                        f"(MAC_MESSAGES_RATE_LIMIT_PER_MINUTE={self._per_minute}). "
+                        "Nothing was sent."
+                    )
+            self._next_token += 1
+            token = self._next_token
+            self._reservations.append((now, token))
+            return token, None
+
+    def release(self, token: int | None) -> None:
+        """Drop a reservation whose send definitely failed before dispatch."""
+        if token is None:
+            return
+        with self._lock:
+            for index, (_, existing) in enumerate(self._reservations):
+                if existing == token:
+                    del self._reservations[index]
+                    return
+
+
+def _read_rate_limit(name: str, default: int) -> int:
+    """Read a non-negative rate limit from the environment, or use default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %d", name, raw, default)
+        return default
+    if value < 0:
+        logger.warning("Negative %s=%r; using default %d", name, raw, default)
+        return default
+    return value
+
+
+def _build_rate_limiter() -> _RateLimiter:
+    per_minute = _read_rate_limit("MAC_MESSAGES_RATE_LIMIT_PER_MINUTE", 10)
+    per_day = _read_rate_limit("MAC_MESSAGES_RATE_LIMIT_PER_DAY", 100)
+    return _RateLimiter(per_minute, per_day)
+
+
+_send_rate_limiter: _RateLimiter = _build_rate_limiter()
 
 
 def _connect_sqlite_readonly(path: str) -> sqlite3.Connection:
@@ -1447,6 +1551,10 @@ def _send_message_to_recipient(
             "Messages automation cannot attach files to a group chat."
         )
 
+    token, limit_error = _send_rate_limiter.reserve()
+    if limit_error:
+        return limit_error
+
     attachment_notes: list[str] = []
     attachment_failures = 0
     for path in attachment_paths:
@@ -1510,6 +1618,8 @@ def _send_message_to_recipient(
         if not sms_result.startswith("Error:"):
             result = sms_result
 
+    if token is not None and result.startswith("Error:"):
+        _send_rate_limiter.release(token)
     if attachment_notes:
         result += " Attachments: " + "; ".join(attachment_notes)
     return result
